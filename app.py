@@ -5,7 +5,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from restaurant_agent import MENU, build_graph, initial_state
+import db
+from restaurant_agent import build_graph, initial_state
 
 PAGE = Path(__file__).with_name("index.html")
 
@@ -39,7 +40,7 @@ class Order:
         while (line := self.outbox.get(timeout=300)) is not None:
             lines.append(line)
         return {"replies": lines, "done": self.done,
-                "menu": [d for d, qty in MENU.items() if qty > 0]}
+                "menu": [d for d, qty in db.get_menu().items() if qty > 0]}
 
 
 order = None

@@ -18,11 +18,12 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
+import db
+
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
-MENU = {"pizza": 5, "burger": 10, "pasta": 0, "salad": 3}  # dish -> qty in stock
-
+# The menu and stock live in SQLite (see db.py)
 COOK_SUCCESS_PROB = 0.6   # 40% chance of failure
 SERVE_SUCCESS_PROB = 0.6  # not specified in the brief, assumed same as cook
 
@@ -39,9 +40,8 @@ EMBED_MODEL = "nomic-embed-text"      # embedding model (served locally by Ollam
 # --------------------------------------------------------------------------
 class OrderState(TypedDict):
     messages: Annotated[list, add_messages]   # user + llm conversation
-    dish_name: str
-    required_qty: int
-    available_qty: str                        # written by order_confirm (string, per spec)
+    items: list                               # [{"dish": str, "qty": int}]
+    available_qty: str                        # written by order_confirm
     status: str   # PENDING | CONFIRMED | PARTIAL | NOT_AVAILABLE | READY | COOK_FAILED
                   # | SERVE_FAILED | COMPLETE | FAILED
     order_retries: int
@@ -56,9 +56,8 @@ class OrderState(TypedDict):
 def initial_state() -> OrderState:
     return {
         "messages": [],
-        "dish_name": "",
-        "required_qty": 0,
-        "available_qty": "0",
+        "items": [],
+        "available_qty": "",
         "status": "PENDING",
         "order_retries": ORDER_RETRIES,
         "cook_retries": COOK_RETRIES,
@@ -87,9 +86,9 @@ def _cosine(a, b) -> float:
     return sum(x * y for x, y in zip(a, b)) / norm if norm else 0.0
 
 
-def closest_dish(embeddings, dish: str) -> Optional[str]:
+def closest_dish(embeddings, dish: str, menu: dict) -> Optional[str]:
     """Return the in-stock menu dish whose embedding is nearest to the requested one."""
-    names = [d for d, qty in MENU.items() if qty > 0 and d != dish]
+    names = [d for d, qty in menu.items() if qty > 0 and d != dish]
     if not names:
         return None
     # nomic-embed-text expects these task prefixes
@@ -98,9 +97,33 @@ def closest_dish(embeddings, dish: str) -> Optional[str]:
     return max(zip(names, docs), key=lambda pair: _cosine(query, pair[1]))[0]
 
 
-def menu_text() -> str:
-    """The dishes currently in stock, read straight from MENU (never from the LLM)."""
-    return "On the menu: " + ", ".join(d for d, qty in MENU.items() if qty > 0) + "."
+def menu_text(menu: dict) -> str:
+    """The dishes currently in stock, read from the database (never from the LLM)."""
+    names = [d for d, qty in menu.items() if qty > 0]
+    return "On the menu: " + ", ".join(names) + "." if names else "Everything is sold out."
+
+
+def describe(items: list) -> str:
+    return ", ".join(f"{i['qty']} {i['dish']}" for i in items)
+
+
+def to_items(raw) -> list:
+    """Clean the model's item list and add together repeated dishes."""
+    totals = {}
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict) and item.get("dish"):
+            dish = _norm_dish(item["dish"])
+            totals[dish] = totals.get(dish, 0) + _qty(item.get("quantity"))
+    return [{"dish": d, "qty": q} for d, q in totals.items()]
+
+
+def parse_order(json_llm, text: str) -> list:
+    """Return the dishes in the message, or [] if it is not a food order."""
+    data = _json(json_llm.invoke([SystemMessage(content=EXTRACT_SYS),
+                                  HumanMessage(content=text)]).content)
+    if str(data.get("is_food_order")).lower() != "true":
+        return []
+    return to_items(data.get("items"))
 
 
 MENU_REQUESTS = {"menu", "show menu", "show me the menu", "what is on the menu",
@@ -136,21 +159,22 @@ def _norm_dish(d: Optional[str]) -> str:
 EXTRACT_SYS = (
     "TASK:EXTRACT\n"
     "You are the order-taking assistant of a restaurant. From the user's message "
-    "extract ONE dish and its quantity. Reply ONLY with JSON: "
-    '{"is_food_order": bool, "dish": string|null, "quantity": int|null}. '
-    "If the message is not about ordering food, is_food_order must be false. "
-    "A food order counts even if the dish may not be on the menu. "
-    'Example: "two burgers please" -> {"is_food_order": true, "dish": "burger", "quantity": 2}. '
-    'Example: "what is the weather?" -> {"is_food_order": false, "dish": null, "quantity": null}.'
+    "extract EVERY dish and its quantity. Reply ONLY with JSON: "
+    '{"is_food_order": bool, "items": [{"dish": string, "quantity": int}]}. '
+    "If the message is not about ordering food, is_food_order must be false and items empty. "
+    "A food order counts even if a dish may not be on the menu. "
+    'Example: "two burgers and one pizza" -> {"is_food_order": true, "items": '
+    '[{"dish": "burger", "quantity": 2}, {"dish": "pizza", "quantity": 1}]}. '
+    'Example: "what is the weather?" -> {"is_food_order": false, "items": []}.'
 )
 
 REPLY_SYS = (
     "TASK:REPLY\n"
     "The restaurant told the user their order is only partially available or unavailable. "
     "Classify the user's reply. Reply ONLY with JSON: "
-    '{"intent": "accept"|"new_order"|"decline"|"unrelated", "dish": string|null, "quantity": int|null}. '
+    '{"intent": "accept"|"new_order"|"decline"|"unrelated", "items": [{"dish": string, "quantity": int}]}. '
     "accept = user agrees to go ahead with the partial quantity; "
-    "new_order = user places a different/new order (fill dish & quantity); "
+    "new_order = user places a different/new order (list every dish in items); "
     "decline = user refuses without a new order; unrelated = not about food ordering."
 )
 
@@ -168,7 +192,8 @@ def say(llm, task: str, context: str) -> str:
 # --------------------------------------------------------------------------
 # Graph builder
 # --------------------------------------------------------------------------
-def build_graph(llm=None, embeddings=None):
+def build_graph(llm=None, embeddings=None, db_path=None):
+    db.init(db_path)
     if llm is None:
         llm = default_llm()
         json_llm = default_llm(format="json")  # forces valid JSON from Llama
@@ -183,7 +208,7 @@ def build_graph(llm=None, embeddings=None):
         fn: Callable[[str], str] = cfg_get(config, "get_input", lambda p: input("\nYou: "))
         text = fn("")
         while text.strip().lower().rstrip("?.!") in MENU_REQUESTS:  # free: costs no retry
-            out(config, menu_text())
+            out(config, menu_text(db.get_menu(db_path)))
             text = fn("")
         return text
 
@@ -197,17 +222,16 @@ def build_graph(llm=None, embeddings=None):
     # ---- nodes ---------------------------------------------------------
     def user_input(state: OrderState, config: RunnableConfig):
         if not state["messages"]:
-            out(config, f"Welcome! {menu_text()} What would you like to order?")
+            out(config, f"Welcome! {menu_text(db.get_menu(db_path))} What would you like to order?")
         else:
-            out(config, f"{menu_text()} What would you like to order?")
+            out(config, f"{menu_text(db.get_menu(db_path))} What would you like to order?")
         text = read_input(config)
         return {"messages": [HumanMessage(content=text)]}
 
     def extract_order(state: OrderState, config: RunnableConfig):
         user_text = state["messages"][-1].content
-        data = _json(json_llm.invoke([SystemMessage(content=EXTRACT_SYS),
-                                      HumanMessage(content=user_text)]).content)
-        if not data.get("is_food_order") or not data.get("dish"):
+        items = parse_order(json_llm, user_text)
+        if not items:
             retries = state["order_retries"] - 1
             msg = say(llm, "NOT_FOOD",
                       "The user's message is unrelated to food ordering. Politely say you are "
@@ -218,23 +242,20 @@ def build_graph(llm=None, embeddings=None):
             if retries <= 0:
                 update["failure_reason"] = "order_retries_exhausted"
             return update
-        return {
-            "dish_name": _norm_dish(data["dish"]),
-            "required_qty": _qty(data.get("quantity")),
-            "intent": "new_order",
-            "status": "PENDING",
-        }
+        return {"items": items, "intent": "new_order", "status": "PENDING"}
 
     def order_confirm(state: OrderState, config: RunnableConfig):
-        dish, req = state["dish_name"], state["required_qty"]
-        avail = MENU.get(dish, 0)  # dish not on menu -> 0
-        if avail <= 0:
+        menu = db.get_menu(db_path)
+        items = state["items"]
+        have = [menu.get(i["dish"], 0) for i in items]
+        if all(n <= 0 for n in have):
             status = "NOT_AVAILABLE"
-        elif avail >= req:
+        elif all(n >= i["qty"] for i, n in zip(items, have)):
             status = "CONFIRMED"
         else:
             status = "PARTIAL"
-        update = {"available_qty": str(avail), "status": status}
+        update = {"status": status, "available_qty": ", ".join(
+            f"{i['dish']}:{n}" for i, n in zip(items, have))}
         if status == "NOT_AVAILABLE":  # a failed attempt costs one order retry
             update["order_retries"] = state["order_retries"] - 1
             if update["order_retries"] <= 0:
@@ -246,25 +267,30 @@ def build_graph(llm=None, embeddings=None):
         s = state
         if s["failure_reason"] == "order_retries_exhausted":
             return {}
-        ctx = (f"dish={s['dish_name']}, requested={s['required_qty']}, "
-               f"available={s['available_qty']}, status={s['status']}, "
-               f"order_retries_left={s['order_retries']}. ")
+        menu = db.get_menu(db_path)
+        # what we can actually serve, worked out in code
+        can = [{"dish": i["dish"], "qty": min(i["qty"], menu.get(i["dish"], 0))}
+               for i in s["items"] if menu.get(i["dish"], 0) > 0]
+        ctx = (f"requested={describe(s['items'])}; can_serve={describe(can) or 'nothing'}. ")
         if s["status"] == "PARTIAL":
-            ctx += ("Tell the user only the available quantity can be served; ask whether to "
-                    "go ahead with it or place a new order.")
+            ctx += "Ask whether to go ahead with what can be served or place a new order."
         else:
-            ctx += "Tell the user the dish is unavailable and ask them to place a new order."
+            ctx += "Say it is unavailable and ask for a new order."
         msg = say(llm, s["status"], ctx)
-        if s["status"] == "NOT_AVAILABLE" and embeddings is not None:
+        if s["status"] == "PARTIAL":
+            msg += f" We can serve: {describe(can)}."
+        for item in s["items"]:  # suggest a swap for each dish we do not have at all
+            if menu.get(item["dish"], 0) > 0 or embeddings is None:
+                continue
             try:
-                suggestion = closest_dish(embeddings, s["dish_name"])
-            except Exception as e:  # a suggestion is optional; never lose the order over it
+                suggestion = closest_dish(embeddings, item["dish"], menu)
+            except Exception as e:  # optional; never lose the order over it
                 suggestion = None
                 out(config, f"[warning] Menu suggestion unavailable: {e}")
-            if suggestion:  # added in code so the model cannot drop or change it
-                msg += f" The closest dish we have is {suggestion}."
+            if suggestion:
+                msg += f" Instead of {item['dish']}, the closest dish we have is {suggestion}."
         if s["status"] == "NOT_AVAILABLE":
-            msg += " " + menu_text()
+            msg += " " + menu_text(menu)
         out(config, msg)
         reply = read_input(config)
         data = _json(json_llm.invoke([SystemMessage(content=REPLY_SYS),
@@ -276,12 +302,12 @@ def build_graph(llm=None, embeddings=None):
                   "intent": intent}
 
         if intent == "accept":
-            update.update(required_qty=int(s["available_qty"]), status="CONFIRMED")
+            update.update(items=can, status="CONFIRMED")
             return update
 
-        if intent == "new_order" and data.get("dish"):
-            update.update(dish_name=_norm_dish(data["dish"]),
-                          required_qty=_qty(data.get("quantity")))
+        new_items = to_items(data.get("items"))
+        if intent == "new_order" and new_items:
+            update["items"] = new_items
             # PARTIAL rejected -> costs a retry. NOT_AVAILABLE was already charged in order_confirm.
             if s["status"] == "PARTIAL":
                 update["order_retries"] = s["order_retries"] - 1
@@ -323,12 +349,17 @@ def build_graph(llm=None, embeddings=None):
         return {"status": "SERVE_FAILED", "serve_retries": s_left, "failure_reason": reason}
 
     def finish_success(state: OrderState, config: RunnableConfig):
-        msg = say(llm, "COMPLETE", f"Tell the user their order of {state['required_qty']} "
-                                   f"{state['dish_name']} is complete.")
+        if not db.save_order(state["items"], True, db_path):
+            msg = "Sorry, the stock changed and we can no longer complete this order."
+            out(config, msg)
+            return {"messages": [AIMessage(content=msg)], "status": "FAILED",
+                    "final_result": "NOT_COMPLETED", "failure_reason": "out_of_stock"}
+        msg = say(llm, "COMPLETE", f"Tell the user their order of {describe(state['items'])} is complete.")
         out(config, msg)
         return {"messages": [AIMessage(content=msg)], "final_result": "COMPLETED"}
 
     def finish_failure(state: OrderState, config: RunnableConfig):
+        db.save_order(state["items"], False, db_path)
         msg = say(llm, "APOLOGY", f"Apologize: the order could not be completed. "
                                   f"Reason: {state['failure_reason']}.")
         out(config, msg)

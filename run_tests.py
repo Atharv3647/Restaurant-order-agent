@@ -1,6 +1,8 @@
 """Simulates TC1-TC3 with a scripted fake LLM (no API key) and scripted cook/serve dice."""
 import json
 import re
+import tempfile
+from pathlib import Path
 
 from langchain_core.messages import AIMessage
 
@@ -13,16 +15,14 @@ class FakeLLM:
     def invoke(self, messages):
         sys, user = messages[0].content, messages[-1].content
         low = user.lower()
-        m = re.search(r"(\d+)\s+([a-z]+)", low)
+        found = [{"dish": d, "quantity": int(q)} for q, d in re.findall(r"(\d+)\s+([a-z]+)", low)]
+        m = bool(found)
         if "TASK:EXTRACT" in sys:
-            if m:
-                return AIMessage(content=json.dumps(
-                    {"is_food_order": True, "dish": m.group(2), "quantity": int(m.group(1))}))
-            return AIMessage(content=json.dumps({"is_food_order": False, "dish": None, "quantity": None}))
+            return AIMessage(content=json.dumps({"is_food_order": m, "items": found}))
         if "TASK:REPLY" in sys:
             if m and not low.startswith(("yes", "ok")):
                 return AIMessage(content=json.dumps(
-                    {"intent": "new_order", "dish": m.group(2), "quantity": int(m.group(1))}))
+                    {"intent": "new_order", "items": found}))
             if low.startswith(("yes", "ok", "go ahead")):
                 return AIMessage(content='{"intent":"accept"}')
             if low.startswith("no"):
@@ -52,7 +52,8 @@ def run(name, inputs, rolls, expect_result, expect_reason):
         r = rolls.pop(0)
         return r
 
-    app = build_graph(FakeLLM())
+    # a fresh temporary database, so tests never change your real stock
+    app = build_graph(FakeLLM(), db_path=Path(tempfile.mkdtemp()) / "test.db")
     final = app.invoke(initial_state(), {"recursion_limit": 80,
                                          "configurable": {"get_input": get_input, "roll": roll}})
     ok = final["final_result"] == expect_result and (expect_reason in final["failure_reason"])
