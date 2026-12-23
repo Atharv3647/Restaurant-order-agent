@@ -181,9 +181,7 @@ At the top of `restaurant_agent.py`:
 ## Limitations
 
 -One dish per order.
--The menu is a Python dictionary, and stock is not reduced after an order.
--One dish per order, and stock is not reduced afterwards
 -Cooking and serving are random simulations
--No database, so nothing is saved
 -The web app handles one order at a time, for one user
--The tests use a fake model, so they do not measure Llama 3.2's accuracy
+-Cooking and serving are random simulations
+
