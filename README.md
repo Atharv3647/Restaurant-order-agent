@@ -78,6 +78,8 @@ Python http.server	Serves the web page and two endpoints	No web framework to ins
 HTML, CSS, JavaScript	Menu, chat and prompt box	No build step needed
 
 How it works, from input to output:-- read this foe the interview
+
+
 1. Browser (HTML, CSS, JavaScript)
 
 index.html shows the menu, chat and prompt box. When you press Enter, JavaScript sends your text as JSON to /send using fetch, and disables the Send button while it waits.
@@ -94,11 +96,11 @@ build_graph() connects the nodes and compiles them. Each node reads the shared O
 extract_order builds a SystemMessage (instructions and examples) and a HumanMessage (your text).
 ChatOllama, from langchain-ollama, sends them to Ollama on your computer.
 Ollama runs Llama 3.2, which splits the text into tokens and generates the answer one token at a time. JSON mode keeps the output valid JSON.
-For "two burgers", the expected answer is {"is_food_order": true, "dish": "burger", "quantity": 2}.
+For "two burgers", the expected answer is {"is_food_order": true, "items": [{"dish": "burger", "quantity": 2}]}.
 Python parses it with _json(), then tidies it with _norm_dish() and _qty().
 5. Checking stock (plain Python)
 
-order_confirm looks up the dish in MENU and sets CONFIRMED, PARTIAL or NOT_AVAILABLE. No model is involved.
+order_confirm looks up every dish in the SQLite database and sets CONFIRMED, PARTIAL or NOT_AVAILABLE. No model is involved.
 
 6. Partial or unavailable orders
 
@@ -118,7 +120,7 @@ cook and serve use random numbers, with a 60% chance of success. Routers retry o
 
 9. Output
 
-finish_success or finish_failure has Llama 3.2 write the closing message and sets final_result. Each message goes into the outbox queue. app.py collects them until the graph needs input or finishes, then returns JSON containing replies, done and menu. JavaScript displays them in the chat. Messages arrive together, not word by word.
+finish_success or finish_failure has Llama 3.2 write the closing message and sets final_result. The order is saved, and stock goes down only if it completed. Each message goes into the outbox queue. app.py collects them until the graph needs input or finishes, then returns JSON containing replies, done and menu. JavaScript displays them in the chat. Messages arrive together, not word by word.
 
 Agent: Welcome! What would you like to order?
 You: 10 pizzas
