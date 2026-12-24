@@ -73,12 +73,14 @@ def initial_state() -> OrderState:
 # --------------------------------------------------------------------------
 def default_llm(**kwargs):
     from langchain_ollama import ChatOllama
-    return ChatOllama(model=LLM_MODEL, temperature=0, **kwargs)
+    return ChatOllama(model=LLM_MODEL, temperature=0,
+                      base_url="http://127.0.0.1:8001", **kwargs)
 
 
 def default_embeddings():
     from langchain_ollama import OllamaEmbeddings
-    return OllamaEmbeddings(model=EMBED_MODEL)
+    return OllamaEmbeddings(model=EMBED_MODEL,
+                            base_url="http://127.0.0.1:8001")
 
 
 def _cosine(a, b) -> float:

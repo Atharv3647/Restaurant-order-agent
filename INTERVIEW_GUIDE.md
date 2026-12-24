@@ -1,14 +1,14 @@
 # Interview guide
 
 ## 30-second pitch
-"I worked on a restaurant ordering agent using LangGraph. A customer types an order in plain English, Llama 3.2 turns it into structured data, and the graph checks stock, then simulates cooking and serving with limited retries. It runs locally through Ollama, uses nomic-embed-text to suggest a similar dish, and has a small web interface."
+"I worked on a restaurant ordering agent using LangGraph. A customer types an order in plain English, Llama 3.2 turns it into structured data, and the graph checks stock, then simulates cooking and serving with limited retries. It takes several dishes in one order, keeps stock in SQLite, runs locally through Ollama, uses nomic-embed-text to suggest a similar dish, and has a small web interface. It read 39 of 40 test messages correctly."
 
 Say accurately which parts you built, changed or got AI help with.
 
 ## Walkthrough of one order ("10 pizzas")
 1. `user_input` shows the menu and reads the text.
-2. `extract_order` asks Llama for JSON: `{"is_food_order": true, "dish": "pizza", "quantity": 10}`.
-3. `order_confirm` compares with `MENU`. Only 5 exist, so the status is `PARTIAL`.
+2. `extract_order` asks Llama for JSON: `{"is_food_order": true, "items": [{"dish": "pizza", "quantity": 10}]}`.
+3. `order_confirm` compares with the stock in SQLite. Only 5 exist, so the status is `PARTIAL`.
 4. `ask_user` offers 5. A "yes" sets the quantity to 5.
 5. `cook` and `serve` succeed or fail at random.
 6. `finish_success` or `finish_failure` writes the last message.
@@ -69,15 +69,28 @@ The model understands language. Python code makes the decisions. Stock, retries 
 
 **Why a thread?** The graph blocks while waiting for input, and the thread keeps that waiting state between requests.
 
-**Is it production ready?** No. It has one shared order, so two tabs interfere. It has no login or saved data. I would use a web framework, per-user sessions, and LangGraph interrupts with a checkpointer.
+**Is it production ready?** No. It has one shared order, so two tabs interfere. It has no login. I would use a web framework, per-user sessions, and LangGraph interrupts with a checkpointer.
 
 ### Testing
 **How do you test something random that uses a model?** The model and the dice are passed in, so tests use a fake model and fixed results. The three scenarios check order retries running out, success after failures, and cook retries running out.
 
-**What is not tested?** The real models' accuracy, the embedding quality and the browser page. I would build a set of sample orders with expected results.
+**What is not tested?** Reply classification, embedding quality and the browser page.
+
+## Database and accuracy
+**Why SQLite?** It is built into Python and needs no server. A large system would use something like PostgreSQL.
+
+**When does stock go down?** After the order is served, in one transaction: all dishes or none.
+
+**How is accuracy measured?** `eval.py` runs 40 messages with known answers (30 orders, 10 unrelated) through Llama 3.2. A message is correct only if all dishes and quantities match.
+
+**What was the result?** 39 of 40, or 97.5%. It is a small test that I would not treat as real-world accuracy.
+
+**What went wrong?** "write me a python program" was read as an order for burgers, fries and pizza.
+
+**How would you fix it?** Show the order and ask the customer to confirm before cooking. This is not built yet.
 
 ## What would you improve?
-Multiple dishes per order, a database that reduces stock, a similarity threshold, per-user sessions, logging, and accuracy tests.
+An order confirmation step, stock reservation while cooking, a similarity threshold, per-user sessions, logging, and a larger accuracy test.
 
 ## Before the interview
 Run the app with the real models. Try a normal, partial, unavailable and unrelated message, and note what actually happens. Open `restaurant_agent.py` and find each node named above.

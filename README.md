@@ -23,7 +23,6 @@ It is **not** a general chatbot. If you ask it something unrelated to food order
 
 ## The flow
 
-```
 START
   │
   ▼
@@ -44,8 +43,6 @@ cook ──success (READY)──► serve ──success──► finish_success 
      (out of retries)          (out of retries)
           ▼                          ▼
       finish_failure ──► END     finish_failure ──► END
-```
-
 ---
 
 ## Retry rules
@@ -65,20 +62,9 @@ Details:
 
 ---
 
-Tech stack
-Technology	What it does here	Why it is used
-Python 3.10+	All backend code	Strong support for AI libraries
-LangGraph	Runs the order as a graph of steps with shared state	Handles branches and retry loops clearly
-LangChain Core	Message types for the model	Common interface, so models can be swapped
-langchain-ollama	Connects Python to Ollama	Gives ready-made chat and embedding classes
-Ollama	Runs the models locally	Free after download, no API key, data stays local
-Llama 3.2	Reads the order, classifies replies, writes messages	Small enough to run on an ordinary computer
-nomic-embed-text	Turns dish names into vectors	Finds the most similar dish
-Python http.server	Serves the web page and two endpoints	No web framework to install
-HTML, CSS, JavaScript	Menu, chat and prompt box	No build step needed
+Tech stack Technology What it does here Why it is used Python 3.10+ All backend code Strong support for AI libraries LangGraph Runs the order as a graph of steps with shared state Handles branches and retry loops clearly LangChain Core Message types for the model Common interface, so models can be swapped langchain-ollama Connects Python to Ollama Gives ready-made chat and embedding classes Ollama Runs the models locally Free after download, no API key, data stays local Llama 3.2 Reads the order, classifies replies, writes messages Small enough to run on an ordinary computer nomic-embed-text Turns dish names into vectors Finds the most similar dish Python http.server Serves the web page and two endpoints No web framework to install HTML, CSS, JavaScript Menu, chat and prompt box No build step needed
 
 How it works, from input to output:-- read this foe the interview
-
 
 1. Browser (HTML, CSS, JavaScript)
 
@@ -92,12 +78,8 @@ app.py receives the request and puts the text into the inbox queue. The graph, w
 
 build_graph() connects the nodes and compiles them. Each node reads the shared OrderState, returns only the fields it changes, and LangGraph merges them. A router function then picks the next node.
 
-4. Understanding the order (LangChain, Ollama, Llama 3.2)
-extract_order builds a SystemMessage (instructions and examples) and a HumanMessage (your text).
-ChatOllama, from langchain-ollama, sends them to Ollama on your computer.
-Ollama runs Llama 3.2, which splits the text into tokens and generates the answer one token at a time. JSON mode keeps the output valid JSON.
-For "two burgers", the expected answer is {"is_food_order": true, "items": [{"dish": "burger", "quantity": 2}]}.
-Python parses it with _json(), then tidies it with _norm_dish() and _qty().
+4. Understanding the order (LangChain, Ollama, Llama 3.2) extract_order builds a SystemMessage (instructions and examples) and a HumanMessage (your text). ChatOllama, from langchain-ollama, sends them to Ollama on your computer. Ollama runs Llama 3.2, which splits the text into tokens and generates the answer one token at a time. JSON mode keeps the output valid JSON. For "two burgers", the expected answer is {"is_food_order": true, "items": [{"dish": "burger", "quantity": 2}]}. Python parses it with _json(), then tidies it with _norm_dish() and _qty().
+
 5. Checking stock (plain Python)
 
 order_confirm looks up every dish in the SQLite database and sets CONFIRMED, PARTIAL or NOT_AVAILABLE. No model is involved.
@@ -110,17 +92,60 @@ ask_user has Llama 3.2 write a short explanation, waits for your reply, then has
 
 Only for unavailable dishes:
 
-OllamaEmbeddings sends the in-stock dish names and the requested name to nomic-embed-text.
-The model returns a vector (a list of numbers) for each.
-_cosine() scores how closely each menu vector points the same way as the requested one.
-The highest score is added to the reply as a suggestion.
-8. Cooking and serving (LangGraph and Python)
+OllamaEmbeddings sends the in-stock dish names and the requested name to nomic-embed-text. The model returns a vector (a list of numbers) for each. _cosine() scores how closely each menu vector points the same way as the requested one. The highest score is added to the reply as a suggestion.
+ 8. Cooking and serving (LangGraph and Python)
 
 cook and serve use random numbers, with a 60% chance of success. Routers retry or stop according to the counters in the state.
 
 9. Output
 
 finish_success or finish_failure has Llama 3.2 write the closing message and sets final_result. The order is saved, and stock goes down only if it completed. Each message goes into the outbox queue. app.py collects them until the graph needs input or finishes, then returns JSON containing replies, done and menu. JavaScript displays them in the chat. Messages arrive together, not word by word.
+
+(Cook and serve are random, so your run will differ.)
+
+---
+
+## Performance monitoring (LLM proxy)
+
+The agent's model calls now go through a monitoring proxy, part of a separate project, the Local LLM Performance & Observability Dashboard.
+
+### Code change
+In `restaurant_agent.py`, `default_llm()` and `default_embeddings()` now set `base_url`:
+
+```python
+ChatOllama(model=LLM_MODEL, temperature=0,
+           base_url="http://127.0.0.1:8001", **kwargs)
+
+OllamaEmbeddings(model=EMBED_MODEL,
+                 base_url="http://127.0.0.1:8001")
+```
+
+The agent's graph, prompts, retry rules and database logic are unchanged.
+
+### Effect on the architecture
+
+Before:
+
+Agent ──► Ollama (port 11434)
+
+
+After:
+
+Browser ──► app.py (8000) ──► LangGraph agent │ ▼ Proxy (8001) ──► Ollama (11434) │ ▼ SQLite metrics.db ──► Dashboard (8502) ▲ CPU / RAM / GPU monitor
+
+
+- **New request path:** the proxy forwards requests to Ollama and passes the replies back.
+- **What is measured:** chat calls are recorded with TTFT, latency, token counts, speed and errors. Embedding calls are forwarded but not recorded.
+- **Separate data:** metrics are stored in the dashboard's `metrics.db`, apart from the restaurant database.
+- **New dependency:** the proxy must be running, or model calls fail. This also applies to `eval.py`. `run_tests.py` uses a fake model, so it is unaffected.
+
+### Run order
+1. Start Ollama.
+2. In the dashboard folder: `uvicorn proxy:app --port 8001`
+3. In the dashboard folder: `streamlit run dashboard.py --server.port 8502`
+4. In this folder: `python app.py`
+
+---
 
 Agent: Welcome! What would you like to order?
 You: 10 pizzas
@@ -185,5 +210,5 @@ At the top of `restaurant_agent.py`:
 -One dish per order.
 -Cooking and serving are random simulations
 -The web app handles one order at a time, for one user
--Cooking and serving are random simulations
+
 
