@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 DB_PATH = Path(__file__).with_name("restaurant.db")
-START_MENU = {"pizza": 5, "burger": 10, "pasta": 0, "salad": 3}  # used only for a new database
+START_MENU = {"pizza": 5, "burger": 10, "pasta": 0, "salad": 13}  # used only for a new database
 
 
 @contextmanager
