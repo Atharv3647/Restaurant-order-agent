@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Restaurant Manager</title>
+  <link rel="stylesheet" href="/static/css/manager.css">
+</head>
+<body>
+
+  <!-- Header -->
+  <header class="topbar">
+    <div>
+      <h1>Manager dashboard</h1>
+      <div class="eyebrow">Restaurant operations</div>
+    </div>
+    <div class="top-actions">
+      <span id="clock"></span>
+      <button type="button" class="secondary" id="logout">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Navigation -->
+    <nav class="tabs" aria-label="Dashboard sections">
+      <button type="button" class="tab active" data-view="overview">Overview</button>
+      <button type="button" class="tab" data-view="menu">Food items</button>
+      <button type="button" class="tab" data-view="inventory">Inventory</button>
+      <button type="button" class="tab" data-view="orders">Orders</button>
+      <button type="button" class="tab" data-view="tables">Tables</button>
+    </nav>
+
+    <!-- Overview -->
+    <section id="overview" class="view">
+      <div class="stats">
+        <article><span>Food items</span><strong id="stat-items">—</strong></article>
+        <article><span>Low stock alerts</span><strong id="stat-alerts">—</strong></article>
+        <article><span>Active orders</span><strong id="stat-orders">—</strong></article>
+        <article><span>Restaurant tables</span><strong id="stat-tables">10</strong></article>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Running low</h2>
+            <p>Items that need restocking soon.</p>
+          </div>
+          <button type="button" class="secondary" data-go="inventory">View inventory</button>
+        </div>
+        <div id="overview-alerts" class="empty">Loading inventory…</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Recent orders</h2>
+            <p>The latest orders from your tables.</p>
+          </div>
+          <button type="button" class="secondary" data-go="orders">View orders</button>
+        </div>
+        <div id="recent-orders" class="empty">Loading orders…</div>
+      </div>
+    </section>
+
+    <!-- Food items -->
+    <section id="menu" class="view hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Food items</h2>
+            <p>Add and update the dishes on your menu.</p>
+          </div>
+          <button type="button" id="add-item">+ Add food item</button>
+        </div>
+        <div id="menu-list"></div>
+      </div>
+    </section>
+
+    <!-- Inventory -->
+    <section id="inventory" class="view hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Inventory alerts</h2>
+            <p>Change serving quantities and keep an eye on low stock.</p>
+          </div>
+          <button type="button" class="secondary" id="refresh-inventory">Refresh</button>
+        </div>
+        <div id="inventory-list"></div>
+      </div>
+    </section>
+
+    <!-- Orders -->
+    <section id="orders" class="view hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>All orders</h2>
+            <p>Stock is reserved before each order is created.</p>
+          </div>
+          <button type="button" class="secondary" id="refresh-orders">Refresh</button>
+        </div>
+        <div id="orders-list"></div>
+      </div>
+    </section>
+
+    <!-- Tables -->
+    <section id="tables" class="view hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Restaurant tables</h2>
+            <p>Ten tables are created automatically on first startup.</p>
+          </div>
+        </div>
+        <div id="tables-list" class="table-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Add / edit food item -->
+  <dialog id="item-dialog" aria-labelledby="form-title">
+    <form id="item-form" method="dialog">
+      <div class="panel-head">
+        <h2 id="form-title">Add food item</h2>
+        <button type="button" class="icon-button" id="close-dialog" aria-label="Close">×</button>
+      </div>
+      <input type="hidden" name="id">
+
+      <label>Item name
+        <input name="name" required maxlength="100" placeholder="e.g. Paneer butter masala">
+      </label>
+      <label>Category
+        <input name="category" value="Main Course" required>
+      </label>
+
+      <div class="form-grid">
+        <label>Servings available
+          <input name="stock_quantity" type="number" min="0" value="0" required>
+        </label>
+        <label>Price (₹)
+          <input name="price" type="number" min="0" step="0.01" value="0" required>
+        </label>
+      </div>
+
+      <div class="form-grid">
+        <label>Warn me when servings reach
+          <input name="low_stock_threshold" type="number" min="0" value="5">
+        </label>
+        <label class="check-label">
+          <input name="is_available" type="checkbox" checked> Available on menu
+        </label>
+      </div>
+
+      <label>Food photo (PNG, JPEG or WebP)
+        <input name="image" type="file" accept="image/png,image/jpeg,image/webp">
+      </label>
+
+      <div id="form-error" role="alert"></div>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" id="cancel-dialog">Cancel</button>
+        <button type="submit">Save item</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/js/manager.js"></script>
+</body>
+</html>

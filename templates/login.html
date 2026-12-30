@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Manager sign in</title>
+  <link rel="stylesheet" href="/static/css/manager.css">
+</head>
+<body class="login-body">
+
+  <form id="login" class="login-card">
+    <div class="eyebrow">Restaurant operations</div>
+    <h1>Manager sign in</h1>
+    <p>Sign in to manage your menu, stock and orders.</p>
+
+    <label>Username
+      <input name="username" autocomplete="username" required value="manager">
+    </label>
+    <label>Password
+      <input name="password" type="password" autocomplete="current-password" required autofocus>
+    </label>
+
+    <button type="submit">Sign in</button>
+    <div id="error" role="alert"></div>
+  </form>
+
+  <script>
+    const form = document.querySelector('#login');
+    const button = form.querySelector('button');
+    const errorBox = document.querySelector('#error');
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const credentials = Object.fromEntries(new FormData(form));
+
+      // Show progress and prevent double clicks
+      errorBox.textContent = '';
+      button.disabled = true;
+      button.textContent = 'Signing in…';
+
+      try {
+        const response = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(credentials),
+        });
+        const data = await response.json().catch(() => ({}));
+
+        if (response.ok) {
+          location.href = data.redirect;
+          return; // keep the button disabled while the next page loads
+        }
+        errorBox.textContent = typeof data.detail === 'string' ? data.detail : 'Sign in failed';
+      } catch {
+        errorBox.textContent = 'Could not reach the server. Check your connection and try again.';
+      }
+
+      button.disabled = false;
+      button.textContent = 'Sign in';
+    });
+  </script>
+</body>
+</html>

@@ -1,87 +1,231 @@
-"""Web interface for the order agent. Run: python app.py  then open http://127.0.0.1:8000"""
-import json
-import queue
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""FastAPI application for the restaurant customer and manager interfaces.
+
+Run: uvicorn app:app --host 127.0.0.1 --port 8000
+Set MANAGER_USERNAME, MANAGER_PASSWORD and SESSION_SECRET in the environment.
+"""
+import hashlib
+import hmac
+import os
+import secrets
 from pathlib import Path
 
+from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from starlette.middleware.sessions import SessionMiddleware
+
 import db
-from restaurant_agent import build_graph, initial_state
 
-PAGE = Path(__file__).with_name("index.html")
+BASE = Path(__file__).resolve().parent
+UPLOAD_DIR = BASE / 'uploads' / 'food'
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app = FastAPI(title='Restaurant Order Agent', version='2.0.0')
+app.add_middleware(SessionMiddleware, secret_key=os.getenv('SESSION_SECRET','replace-this-development-secret-before-deployment'), same_site='lax', https_only=os.getenv('COOKIE_SECURE','0')=='1')
+app.mount('/uploads', StaticFiles(directory=str(BASE/'uploads'), check_dir=False), name='uploads')
+app.mount('/static', StaticFiles(directory=str(BASE/'static'), check_dir=False), name='static')
 
 
-class Order:
-    """One order: runs the graph in a thread and talks to it through two queues."""
+def _hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 240000).hex()
+    return f'{salt}${digest}'   
 
-    def __init__(self):
-        self.inbox, self.outbox = queue.Queue(), queue.Queue()
-        self.done = False
-        threading.Thread(target=self._run, daemon=True).start()
 
-    def _get_input(self, _):
-        self.outbox.put(None)  # None = "your turn"
-        text = self.inbox.get()
-        if text is None:
-            raise SystemExit  # order was replaced by a new one
-        return text
+def _verify_password(password, stored):
+    try:
+        salt, expected = stored.split('$',1)
+        actual = _hash_password(password,salt).split('$',1)[1]
+        return hmac.compare_digest(actual,expected)
+    except Exception:
+        return False
 
-    def _run(self):
+
+@app.on_event('startup')
+def startup():
+    db.init()
+    db.create_manager("manager", "123")
+    # Bootstrap a development manager only when no manager exists. Change via env before first run.
+    import sqlite3
+    with sqlite3.connect(db.DB_PATH) as con:
+        exists=con.execute("SELECT 1 FROM users WHERE username=?",(os.getenv('MANAGER_USERNAME','manager'),)).fetchone()
+        if not exists:
+            con.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?, 'manager')",
+                        (os.getenv('MANAGER_USERNAME','manager'),_hash_password(os.getenv('MANAGER_PASSWORD','ChangeMe123!'))))
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+class MenuBody(BaseModel):
+    name: str = Field(min_length=1,max_length=100)
+    category: str = Field(default='General',max_length=60)
+    stock_quantity: int = Field(default=0,ge=0)
+    price: float = Field(default=0,ge=0)
+    is_available: bool = True
+    low_stock_threshold: int = Field(default=5,ge=0)
+
+class StockBody(BaseModel):
+    delta: int
+    reason: str = 'manager adjustment'
+
+class OrderLine(BaseModel):
+    name: str
+    quantity: int = Field(gt=0,le=100)
+
+class CustomerOrder(BaseModel):
+    items: list[OrderLine] = Field(min_length=1)
+
+
+def manager_required(request: Request):
+    if not request.session.get('manager_id'):
+        raise HTTPException(status_code=401,detail='Manager login required')
+    return request.session['manager_id']
+
+
+@app.get('/', response_class=HTMLResponse)
+def customer_page():
+    return (BASE/'index.html').read_text(encoding='utf-8')
+
+
+@app.get('/manager', response_class=HTMLResponse)
+def manager_page():
+    return (BASE/'templates'/'manager.html').read_text(encoding='utf-8')
+
+
+@app.get('/login', response_class=HTMLResponse)
+def login_page():
+    return (BASE/'templates'/'login.html').read_text(encoding='utf-8')
+
+
+@app.post('/api/auth/login')
+def login(body: LoginBody, request: Request):
+    import sqlite3
+    with sqlite3.connect(db.DB_PATH) as con:
+        row=con.execute('SELECT id,password_hash,role FROM users WHERE username=?',(body.username,)).fetchone()
+    if not row or not _verify_password(body.password,row[1]) or row[2] != 'manager':
+        raise HTTPException(status_code=401,detail='Invalid manager credentials')
+    request.session.clear(); request.session['manager_id']=row[0]
+    return {'ok':True,'redirect':'/manager'}
+
+
+@app.post('/api/auth/logout')
+def logout(request: Request, _=Depends(manager_required)):
+    request.session.clear(); return {'ok':True}
+
+
+@app.get('/api/auth/me')
+def auth_me(_=Depends(manager_required)):
+    return {'authenticated':True,'role':'manager'}
+
+
+@app.get('/api/menu')
+def menu(include_unavailable: bool = True):
+    return db.list_menu(include_unavailable=include_unavailable)
+
+
+@app.post('/api/menu')
+def menu_create(body: MenuBody, _=Depends(manager_required)):
+    try: return db.create_menu_item(body.model_dump())
+    except Exception as e: raise HTTPException(status_code=409,detail=str(e))
+
+
+@app.put('/api/menu/{item_id}')
+def menu_update(item_id: int, body: dict, _=Depends(manager_required)):
+    try: result=db.update_menu_item(item_id,body)
+    except Exception as e: raise HTTPException(status_code=400,detail=str(e))
+    if not result: raise HTTPException(status_code=404,detail='Food item not found')
+    return result
+
+
+@app.delete('/api/menu/{item_id}')
+def menu_delete(item_id: int, _=Depends(manager_required)):
+    if not db.delete_menu_item(item_id): raise HTTPException(status_code=404,detail='Food item not found')
+    return {'ok':True}
+
+
+@app.post('/api/menu/{item_id}/image')
+async def menu_image(item_id: int, image: UploadFile=File(...), _=Depends(manager_required)):
+    if not db.get_menu_item(item_id): raise HTTPException(status_code=404,detail='Food item not found')
+    allowed={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp'}
+    if image.content_type not in allowed: raise HTTPException(status_code=415,detail='Upload JPEG, PNG or WebP image')
+    content=await image.read()
+    if len(content)>5*1024*1024: raise HTTPException(status_code=413,detail='Image must be 5 MB or smaller')
+    filename=f'{item_id}-{secrets.token_hex(8)}{allowed[image.content_type]}'
+    (UPLOAD_DIR/filename).write_bytes(content)
+    return db.update_menu_item(item_id,{'image_path':f'/uploads/food/{filename}'})
+
+
+@app.get('/api/inventory/alerts')
+def inventory_alerts(_=Depends(manager_required)):
+    return db.get_inventory_alerts()
+
+
+@app.post('/api/inventory/{item_id}/adjust')
+def inventory_adjust(item_id: int, body: StockBody, _=Depends(manager_required)):
+    try: qty=db.adjust_stock(item_id,body.delta,body.reason)
+    except ValueError as e: raise HTTPException(status_code=400,detail=str(e))
+    if qty is None: raise HTTPException(status_code=404,detail='Food item not found')
+    return {'item_id':item_id,'stock_quantity':qty}
+
+
+@app.get('/api/tables')
+def tables(_=Depends(manager_required)):
+    return db.get_tables()
+
+
+@app.get('/api/orders')
+def orders(_=Depends(manager_required)):
+    return db.list_orders()
+
+
+@app.post('/api/customer/session/{table_number}')
+def customer_session(table_number: int, request: Request, response: Response):
+    session_id=request.cookies.get('restaurant_session') or secrets.token_urlsafe(24)
+    result=db.create_customer_session(table_number,session_id)
+    if not result: raise HTTPException(status_code=404,detail='Unknown table')
+    response.set_cookie('restaurant_session', session_id, httponly=True, samesite='lax', secure=os.getenv('COOKIE_SECURE','0')=='1', max_age=60*60*12)
+    return {'session':result,'menu':db.list_menu(include_unavailable=False)}
+
+
+@app.post('/api/customer/orders/{table_number}')
+def customer_order(table_number: int, body: CustomerOrder):
+    try:
+        order=db.create_order(table_number,[x.model_dump() for x in body.items])
+    except ValueError as e:
+        raise HTTPException(status_code=409,detail=str(e))
+    return order
+
+
+@app.post('/api/customer/chat/{table_number}')
+def customer_chat(table_number: int, body: dict):
+    """Use the existing LLM extraction helper, then enforce strict DB stock rules."""
+    text = str(body.get('text','')).strip()
+    if not text: raise HTTPException(status_code=400, detail='Please enter an order')
+    try:
+        from restaurant_agent import default_llm, parse_order, default_embeddings, closest_dish
+        items = parse_order(default_llm(), text)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f'AI order extraction is unavailable. Check Ollama and its configured proxy: {e}')
+    if not items: return {'accepted':False,'message':'I could not identify a food order. Please name the dishes and quantities.'}
+    try:
+        order = db.create_order(table_number, items)
+        return {'accepted':True,'order':order,'message':f"Order #{order['id']} confirmed for Table {table_number}."}
+    except ValueError as e:
+        menu = db.get_menu()
+        suggestions=[]
         try:
-            build_graph().invoke(initial_state(), {"recursion_limit": 60, "configurable": {
-                "get_input": self._get_input, "emit": self.outbox.put}})
-        except Exception as e:
-            self.outbox.put(f"Something went wrong: {e}. Check that Ollama is running.")
-        self.done = True
-        self.outbox.put(None)
-
-    def replies(self):
-        lines = []
-        while (line := self.outbox.get(timeout=300)) is not None:
-            lines.append(line)
-        return {"replies": lines, "done": self.done,
-                "menu": [d for d, qty in db.get_menu().items() if qty > 0]}
+            embeddings=default_embeddings()
+            for item in items:
+                if menu.get(item['dish'],0) < item['qty']:
+                    suggestion=closest_dish(embeddings,item['dish'],menu)
+                    if suggestion: suggestions.append({'requested':item['dish'],'suggestion':suggestion})
+        except Exception:
+            pass
+        return {'accepted':False,'message':str(e),'suggestions':suggestions}
 
 
-order = None
-lock = threading.Lock()
-
-
-class Handler(BaseHTTPRequestHandler):
-    def send(self, body: bytes, kind: str):
-        self.send_response(200)
-        self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path != "/":
-            return self.send_error(404)
-        self.send(PAGE.read_bytes(), "text/html; charset=utf-8")
-
-    def do_POST(self):
-        global order
-        # JSON only, so other websites can't post to this local server
-        if self.headers.get("Content-Type") != "application/json":
-            return self.send_error(415)
-        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
-        with lock:
-            if self.path == "/start":
-                if order:
-                    order.inbox.put(None)
-                order = Order()
-            elif self.path == "/send" and order and not order.done:
-                order.inbox.put(str(data.get("text", "")))
-            else:
-                return self.send_error(409)
-            result = order.replies()
-        self.send(json.dumps(result).encode(), "application/json")
-
-    def log_message(self, *args):
-        pass
-
-
-if __name__ == "__main__":
-    print("Open http://127.0.0.1:8000  (Ctrl+C to stop)")
-    ThreadingHTTPServer(("127.0.0.1", 8000), Handler).serve_forever()
+@app.get('/health')
+def health(): return {'status':'ok'}

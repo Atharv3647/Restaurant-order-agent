@@ -1,71 +1,260 @@
 <!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Restaurant orders</title>
-<style>
-:root{--bg:#eef2ec;--board:#1f4a3a;--ink:#17211c;--card:#fff;--line:#c5d0c6;--hot:#f2b33d}
-@media(prefers-color-scheme:dark){:root{--bg:#121a16;--ink:#e8eee9;--card:#1c2721;--line:#3a4a40}}
-*{box-sizing:border-box}
-body{margin:0;height:100dvh;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-main{max-width:680px;height:100%;margin:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
-#board{background:var(--board);color:#fff;border-radius:6px;padding:16px 24px;text-align:center}
-h1{margin:0 0 8px;font:600 28px Georgia,serif}
-#menu button{background:none;border:0;border-bottom:2px dotted var(--hot);color:inherit;font:20px Georgia,serif;margin:4px 14px;cursor:pointer;text-transform:capitalize}
-#chat{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
-#chat p{margin:0;max-width:85%;white-space:pre-wrap}
-#chat .me{align-self:flex-end;background:var(--line);padding:8px 14px;border-radius:16px}
-#box{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:12px}
-textarea{width:100%;border:0;outline:0;resize:none;background:none;color:inherit;font:inherit}
-#box:focus-within{border-color:var(--board);box-shadow:0 0 0 2px var(--board)}
-.row{display:flex;justify-content:space-between;align-items:center}
-.row button{border:0;border-radius:10px;padding:7px 14px;background:var(--board);color:#fff;font:inherit;cursor:pointer}
-button:disabled{opacity:.4;cursor:default}
-</style>
-<main>
-  <section id="board"><h1>Today’s menu</h1><div id="menu"></div></section>
-  <div id="chat" aria-live="polite"></div>
-  <div id="box">
-    <textarea id="text" rows="2" aria-label="Your order" placeholder="What would you like to order? For example, 2 burgers"></textarea>
-    <div class="row"><button id="new">New order</button><button id="send">Send</button></div>
-  </div>
-</main>
-<script>
-const $ = id => document.getElementById(id);
-let busy = false, done = false;
-function add(text, who) {
-  const p = document.createElement("p");
-  p.textContent = text; p.className = who || "";
-  $("chat").append(p); $("chat").scrollTop = $("chat").scrollHeight;
-  return p;
-}
-async function call(path, body) {
-  busy = true; done = false; $("send").disabled = $("new").disabled = true;
-  const wait = add("Working on it…");
-  try {
-    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-    if (!r.ok) throw 0;
-    const data = await r.json();
-    data.replies.forEach(t => add(t));
-    done = data.done;
-    if (done) add("This order is closed. Select “New order” to start another.");
-    $("menu").replaceChildren(...data.menu.map(d => {
-      const b = document.createElement("button");
-      b.textContent = d;
-      b.onclick = () => { $("text").value = "1 " + d; $("text").focus(); };
-      return b;
-    }));
-  } catch { add("No reply from the server. Check the terminal, then select “New order”."); done = true; }
-  wait.remove(); busy = false; $("new").disabled = false; $("send").disabled = done;
-  $("text").focus();
-}
-function send() {
-  const text = $("text").value.trim();
-  if (!text || busy || done) return;
-  add(text, "me"); $("text").value = "";
-  call("/send", {text});
-}
-$("send").onclick = send;
-$("new").onclick = () => { $("chat").replaceChildren(); call("/start", {}); };
-$("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
-call("/start", {});
-</script>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Restaurant ordering</title>
+  <style>
+    /* ===== Base ===== */
+    :root {
+      --green: #174936;
+      --line: #e2e9e2;
+      --muted: #5f6e65;
+      font-family: system-ui, sans-serif;
+      color: #1b2c23;
+      background: #f2f5f1;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1050px; margin: 25px auto; padding: 0 18px; }
+    .muted { color: var(--muted); font-size: 14px; }
+    .error { color: #a33d32; }
+
+    /* ===== Header ===== */
+    .head { background: #173d30; color: white; padding: 25px max(20px, calc((100vw - 1050px) / 2)); }
+    .head h1 { margin: 0; }
+    .head p { margin: 5px 0 0; color: #d1e1d6; }
+
+    /* ===== Controls ===== */
+    .bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+    button, input, select { font: inherit; min-height: 44px; border-radius: 8px; }
+    select, input { padding: 10px; border: 1px solid #c5d0c7; background: white; }
+    button { padding: 9px 16px; border: 0; background: var(--green); color: white; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
+    :focus-visible { outline: 3px solid #e5a83b; outline-offset: 2px; }
+
+    /* ===== Layout and cards ===== */
+    .layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; align-items: start; }
+    .menu { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
+    .card, .cart, .chat { background: white; border: 1px solid var(--line); border-radius: 12px; padding: 15px; }
+    .card img { width: 100%; height: 130px; object-fit: cover; border-radius: 8px; background: #edf2ed; }
+    .card h3 { margin: 10px 0 3px; }
+    .card-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; }
+    .cart { position: sticky; top: 12px; margin-top: 18px; }
+    .cart h2 { margin-top: 0; }
+    .place { width: 100%; margin: 12px 0; }
+
+    /* ===== Cart lines ===== */
+    .cartline, .total { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; }
+    .cartline { border-bottom: 1px solid var(--line); }
+    .qty { display: flex; align-items: center; gap: 8px; }
+    .qty button { min-width: 44px; padding: 0; }
+    .total { font-weight: 700; }
+
+    /* ===== Assistant ===== */
+    .chat { margin-top: 18px; }
+    .chat form { display: flex; gap: 8px; }
+    .chat input { flex: 1; min-width: 0; }
+    .msg { padding: 10px; margin: 8px 0; border-radius: 8px; background: #f2f5f1; white-space: pre-wrap; }
+
+    @media (max-width: 700px) {
+      .layout { grid-template-columns: 1fr; }
+      .cart { position: static; }
+    }
+  </style>
+</head>
+<body>
+  <header class="head">
+    <h1>Today’s menu</h1>
+    <p>Freshly prepared. Order straight from your table.</p>
+  </header>
+
+  <main>
+    <div class="bar">
+      <label>Your table <select id="table"></select></label>
+      <span id="session" class="muted">Choose your table to begin.</span>
+    </div>
+
+    <div class="layout">
+      <section>
+        <h2>Available dishes</h2>
+        <div id="menu" class="menu">Loading menu…</div>
+      </section>
+
+      <aside class="cart">
+        <h2>Your order</h2>
+        <div id="cart">Your cart is empty. Tap “Add” on a dish.</div>
+        <button type="button" id="place" class="place" disabled>Place order</button>
+        <div id="result" aria-live="polite"></div>
+      </aside>
+    </div>
+
+    <section class="chat">
+      <h2>Order with the AI assistant</h2>
+      <p class="muted">Try “2 burgers and one pizza”. We check stock before confirming.</p>
+      <form id="chat-form">
+        <input id="message" aria-label="Your order" placeholder="Type your order…" required>
+        <button type="submit" id="send">Send</button>
+      </form>
+      <div id="chat-result" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script>
+    // ===== Helpers =====
+    const $ = (id) => document.getElementById(id);
+    let menu = [];
+    let cart = {}; // dish id -> quantity
+
+    async function api(url, options = {}) {
+      const response = await fetch(url, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...options.headers },
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Request failed');
+      return data;
+    }
+
+    // Makes text safe to place inside HTML
+    function esc(value) {
+      const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+      return String(value ?? '').replace(/[&<>"']/g, (c) => entities[c]);
+    }
+
+    const money = (value) => '₹' + Number(value || 0).toFixed(2);
+    const tableNo = () => Number($('table').value);
+    const findDish = (id) => menu.find((dish) => dish.id == id);
+
+    function showResult(text, isError = false) {
+      $('result').className = isError ? 'error' : '';
+      $('result').textContent = text;
+    }
+
+    // ===== Menu and table =====
+    async function loadMenu() {
+      menu = await api('/api/menu?include_unavailable=false');
+
+      $('menu').innerHTML = menu.map((dish) => `
+        <article class="card">
+          <img src="${esc(dish.image_path || '')}" onerror="this.style.visibility='hidden'" alt="">
+          <h3>${esc(dish.name)}</h3>
+          <div class="muted">${esc(dish.category)} · ${dish.stock_quantity} available</div>
+          <div class="card-foot">
+            <strong>${money(dish.price)}</strong>
+            <button type="button" onclick="change(${dish.id}, 1)"
+              ${dish.stock_quantity > 0 ? '' : 'disabled'}>
+              ${dish.stock_quantity > 0 ? 'Add' : 'Sold out'}
+            </button>
+          </div>
+        </article>`).join('') || 'No dishes available.';
+
+      // Keep the cart in line with the latest stock
+      for (const id in cart) {
+        cart[id] = Math.min(cart[id], findDish(id)?.stock_quantity ?? 0);
+        if (cart[id] <= 0) delete cart[id];
+      }
+      renderCart();
+    }
+
+    async function selectTable() {
+      try {
+        await api(`/api/customer/session/${tableNo()}`, { method: 'POST' });
+        $('session').textContent = `Ordering for Table ${tableNo()}`;
+      } catch (error) {
+        $('session').textContent = error.message;
+      }
+    }
+
+    // ===== Cart =====
+    window.change = (id, amount) => {
+      const stock = findDish(id)?.stock_quantity ?? 0;
+      cart[id] = Math.min(stock, Math.max(0, (cart[id] || 0) + amount));
+      if (!cart[id]) delete cart[id];
+      showResult('');
+      renderCart();
+    };
+
+    function renderCart() {
+      const entries = Object.entries(cart);
+      let total = 0;
+
+      const lines = entries.map(([id, quantity]) => {
+        const dish = findDish(id);
+        total += dish.price * quantity;
+        return `
+          <div class="cartline">
+            <span>${esc(dish.name)}<br><small class="muted">${money(dish.price * quantity)}</small></span>
+            <span class="qty">
+              <button type="button" onclick="change(${id}, -1)" aria-label="Remove one">−</button>
+              ${quantity}
+              <button type="button" onclick="change(${id}, 1)" aria-label="Add one"
+                ${quantity >= dish.stock_quantity ? 'disabled' : ''}>+</button>
+            </span>
+          </div>`;
+      });
+
+      $('cart').innerHTML = entries.length
+        ? lines.join('') + `<div class="total"><span>Total</span><span>${money(total)}</span></div>`
+        : 'Your cart is empty. Tap “Add” on a dish.';
+      $('place').disabled = !entries.length;
+    }
+
+    // ===== Ordering =====
+    async function placeOrder() {
+      const items = Object.entries(cart).map(([id, quantity]) => ({ name: findDish(id).name, quantity }));
+      $('place').disabled = true; // prevents ordering twice
+      showResult('Sending your order…');
+
+      try {
+        const order = await api(`/api/customer/orders/${tableNo()}`, {
+          method: 'POST',
+          body: JSON.stringify({ items }),
+        });
+        cart = {};
+        renderCart();
+        showResult(`Order #${order.id} confirmed for Table ${tableNo()}.`);
+        await loadMenu().catch(console.error);
+      } catch (error) {
+        showResult(error.message, true);
+        renderCart();
+      }
+    }
+
+    async function sendMessage(event) {
+      event.preventDefault();
+      $('send').disabled = true;
+      $('chat-result').textContent = 'Thinking…';
+
+      try {
+        const reply = await api(`/api/customer/chat/${tableNo()}`, {
+          method: 'POST',
+          body: JSON.stringify({ text: $('message').value }),
+        });
+        $('chat-result').innerHTML =
+          `<div class="msg ${reply.accepted ? '' : 'error'}">${esc(reply.message)}</div>`;
+        if (reply.accepted) {
+          $('message').value = '';
+          await loadMenu().catch(console.error);
+        }
+      } catch (error) {
+        $('chat-result').textContent = error.message;
+      } finally {
+        $('send').disabled = false;
+      }
+    }
+
+    // ===== Start =====
+    async function init() {
+      for (let n = 1; n <= 10; n++) $('table').add(new Option(`Table ${n}`, n));
+      $('table').onchange = selectTable;
+      $('place').onclick = placeOrder;
+      $('chat-form').onsubmit = sendMessage;
+      await loadMenu();
+      await selectTable();
+    }
+
+    init().catch((error) => { $('menu').textContent = error.message; });
+  </script>
+</body>
+</html>
