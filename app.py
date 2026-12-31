@@ -45,7 +45,6 @@ def _verify_password(password, stored):
 @app.on_event('startup')
 def startup():
     db.init()
-    db.create_manager("manager", "123")
     # Bootstrap a development manager only when no manager exists. Change via env before first run.
     import sqlite3
     with sqlite3.connect(db.DB_PATH) as con:
@@ -199,32 +198,69 @@ def customer_order(table_number: int, body: CustomerOrder):
     return order
 
 
+@app.get('/api/customer/orders/{table_number}')
+def customer_orders(table_number: int, request: Request):
+    session_id=request.cookies.get('restaurant_session')
+    orders=db.customer_orders(table_number,session_id)
+    if orders is None: raise HTTPException(status_code=403,detail='Select this table to start a customer session')
+    return orders
+
+
+@app.post('/api/customer/orders/{table_number}/{order_id}/cancel')
+def customer_cancel_order(table_number: int, order_id: int, request: Request):
+    session_id=request.cookies.get('restaurant_session')
+    if not db.get_customer_session(session_id,table_number):
+        raise HTTPException(status_code=403,detail='Customer session does not match this table')
+    try: return db.cancel_customer_order(order_id,table_number,session_id)
+    except ValueError as e: raise HTTPException(status_code=409,detail=str(e))
+
+
 @app.post('/api/customer/chat/{table_number}')
-def customer_chat(table_number: int, body: dict):
-    """Use the existing LLM extraction helper, then enforce strict DB stock rules."""
+def customer_chat(table_number: int, body: dict, request: Request):
+    """Single-pass chat endpoint: no graph loop; enforce session attempt and stock rules."""
     text = str(body.get('text','')).strip()
-    if not text: raise HTTPException(status_code=400, detail='Please enter an order')
+    if not text: raise HTTPException(status_code=400, detail='Please enter a message')
+    session_id=request.cookies.get('restaurant_session')
+    if not db.get_customer_session(session_id,table_number):
+        raise HTTPException(status_code=403,detail='Select your table to start a customer session')
+
+    # Recommendations are generated from the live, available menu; no LLM or embedding call.
+    from restaurant_agent import is_recommendation_request as is_recommendation, recommendation_message
+    if is_recommendation(text):
+        menu_items=db.list_menu(include_unavailable=False)
+        return {'accepted':False,'kind':'recommendation','message':recommendation_message(menu_items),
+                'recommendations':[{'name':m['name'],'price':m['price'],'stock_quantity':m['stock_quantity']} for m in menu_items[:3]],
+                'attempts_remaining':max(0,3-db.get_chat_attempts(session_id))}
+
     try:
-        from restaurant_agent import default_llm, parse_order, default_embeddings, closest_dish
+        from restaurant_agent import default_llm, parse_order
         items = parse_order(default_llm(), text)
     except Exception as e:
         raise HTTPException(status_code=503, detail=f'AI order extraction is unavailable. Check Ollama and its configured proxy: {e}')
-    if not items: return {'accepted':False,'message':'I could not identify a food order. Please name the dishes and quantities.'}
+
+    if not items:
+        state=db.consume_chat_attempt(session_id,3)
+        if state['exhausted']:
+            message='I can only help with restaurant orders. You have used all 3 order attempts for this table session. Please ask the restaurant staff for help.'
+        else:
+            message=f"Sorry, I'm only able to help with restaurant orders. You have {state['remaining']} of 3 order attempts remaining. You can ask me about the menu or place a food order."
+        return {'accepted':False,'kind':'unrelated','message':message,'attempts_remaining':state['remaining'],'attempts_used':state['used']}
+
     try:
         order = db.create_order(table_number, items)
-        return {'accepted':True,'order':order,'message':f"Order #{order['id']} confirmed for Table {table_number}."}
+        return {'accepted':True,'order':order,'message':f"Order #{order['id']} confirmed for Table {table_number}.",
+                'attempts_remaining':max(0,3-db.get_chat_attempts(session_id))}
     except ValueError as e:
-        menu = db.get_menu()
-        suggestions=[]
-        try:
-            embeddings=default_embeddings()
-            for item in items:
-                if menu.get(item['dish'],0) < item['qty']:
-                    suggestion=closest_dish(embeddings,item['dish'],menu)
-                    if suggestion: suggestions.append({'requested':item['dish'],'suggestion':suggestion})
-        except Exception:
-            pass
-        return {'accepted':False,'message':str(e),'suggestions':suggestions}
+        state=db.consume_chat_attempt(session_id,3)
+        menu_items=db.list_menu(include_unavailable=False)
+        suggestions=[m['name'] for m in menu_items[:3]]
+        message=str(e)
+        if state['exhausted']:
+            message += ' You have used all 3 order attempts for this table session. Please ask the restaurant staff for help.'
+        else:
+            message += f" You have {state['remaining']} of 3 order attempts remaining."
+        return {'accepted':False,'kind':'stock_error','message':message,'suggestions':suggestions,
+                'attempts_remaining':state['remaining'],'attempts_used':state['used']}
 
 
 @app.get('/health')

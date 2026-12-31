@@ -97,6 +97,12 @@
         <button type="submit" id="send">Send</button>
       </form>
       <div id="chat-result" aria-live="polite"></div>
+      <p id="attempts" class="muted" aria-live="polite">Unrelated or rejected requests use one of 3 attempts.</p>
+    </section>
+
+    <section class="chat" id="customer-orders">
+      <h2>Your active orders</h2>
+      <div id="customer-order-list">Loading orders…</div>
     </section>
   </main>
 
@@ -161,10 +167,29 @@
       try {
         await api(`/api/customer/session/${tableNo()}`, { method: 'POST' });
         $('session').textContent = `Ordering for Table ${tableNo()}`;
+        await loadCustomerOrders();
       } catch (error) {
         $('session').textContent = error.message;
       }
     }
+
+    async function loadCustomerOrders() {
+      const orders = await api(`/api/customer/orders/${tableNo()}`);
+      $('customer-order-list').innerHTML = orders.length ? orders.map(o => `
+        <div class="msg"><strong>Order #${o.id}</strong> · ${esc(o.status)}<br>
+        ${o.items.map(i => `${esc(i.item_name)} × ${i.quantity}`).join(', ')}<br>
+        ${o.status === 'confirmed' ? `<button type="button" onclick="cancelOrder(${o.id})">Cancel order</button>` : '<small>Cancellation unavailable after preparation begins.</small>'}
+        </div>`).join('') : 'No active orders for this table.';
+    }
+
+    window.cancelOrder = async (id) => {
+      if (!confirm(`Cancel order #${id}? Reserved stock will be returned.`)) return;
+      try {
+        await api(`/api/customer/orders/${tableNo()}/${id}/cancel`, { method: 'POST' });
+        $('chat-result').textContent = `Order #${id} cancelled. You can now place a replacement order.`;
+        await Promise.all([loadCustomerOrders(), loadMenu()]);
+      } catch (error) { $('chat-result').textContent = error.message; }
+    };
 
     // ===== Cart =====
     window.change = (id, amount) => {
@@ -214,7 +239,7 @@
         cart = {};
         renderCart();
         showResult(`Order #${order.id} confirmed for Table ${tableNo()}.`);
-        await loadMenu().catch(console.error);
+        await Promise.all([loadMenu(), loadCustomerOrders()]).catch(console.error);
       } catch (error) {
         showResult(error.message, true);
         renderCart();
@@ -233,9 +258,12 @@
         });
         $('chat-result').innerHTML =
           `<div class="msg ${reply.accepted ? '' : 'error'}">${esc(reply.message)}</div>`;
+        if (reply.attempts_remaining !== undefined) $('attempts').textContent = `${reply.attempts_remaining} of 3 order attempts remaining.`;
         if (reply.accepted) {
           $('message').value = '';
-          await loadMenu().catch(console.error);
+          await Promise.all([loadMenu(), loadCustomerOrders()]).catch(console.error);
+        } else if (reply.kind === 'recommendation') {
+          // Recommendations come from the live menu; they do not consume an order attempt.
         }
       } catch (error) {
         $('chat-result').textContent = error.message;

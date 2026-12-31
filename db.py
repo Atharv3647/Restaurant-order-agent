@@ -105,6 +105,11 @@ def init(path=None):
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS customer_chat_attempts (
+            session_id TEXT PRIMARY KEY REFERENCES customer_sessions(id) ON DELETE CASCADE,
+            attempts_used INTEGER NOT NULL DEFAULT 0 CHECK(attempts_used >= 0),
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         CREATE INDEX IF NOT EXISTS idx_orders_status ON orders_v2(status);
         CREATE INDEX IF NOT EXISTS idx_orders_table ON orders_v2(table_id);
         CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
@@ -195,8 +200,13 @@ def create_customer_session(table_number, session_id, path=None):
     with _connect(path) as con:
         table = con.execute("SELECT * FROM restaurant_tables WHERE table_number=?", (table_number,)).fetchone()
         if not table: return None
-        con.execute("INSERT OR IGNORE INTO customer_sessions(id,table_id) VALUES(?,?)", (session_id,table['id']))
-        con.execute("UPDATE customer_sessions SET last_seen=CURRENT_TIMESTAMP WHERE id=? AND table_id=?", (session_id,table['id']))
+        previous=con.execute("SELECT table_id FROM customer_sessions WHERE id=?",(session_id,)).fetchone()
+        if previous and previous['table_id'] != table['id']:
+            con.execute("UPDATE customer_sessions SET table_id=?,last_seen=CURRENT_TIMESTAMP WHERE id=?",(table['id'],session_id))
+            con.execute("DELETE FROM customer_chat_attempts WHERE session_id=?",(session_id,))
+        else:
+            con.execute("INSERT OR IGNORE INTO customer_sessions(id,table_id) VALUES(?,?)", (session_id,table['id']))
+            con.execute("UPDATE customer_sessions SET last_seen=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
         return {'session_id':session_id,'table_id':table['id'],'table_number':table_number}
 
 
@@ -318,3 +328,60 @@ def create_manager(username, password, path=None):
             (username, password_hash)
         )
 
+
+
+def get_customer_session(session_id, table_number, path=None):
+    if not session_id: return None
+    with _connect(path) as con:
+        row = con.execute("SELECT cs.id, rt.table_number FROM customer_sessions cs JOIN restaurant_tables rt ON rt.id=cs.table_id WHERE cs.id=? AND rt.table_number=?", (session_id, table_number)).fetchone()
+        return _dict(row)
+
+
+def get_chat_attempts(session_id, path=None):
+    with _connect(path) as con:
+        row = con.execute("SELECT attempts_used FROM customer_chat_attempts WHERE session_id=?", (session_id,)).fetchone()
+        return int(row['attempts_used']) if row else 0
+
+
+def consume_chat_attempt(session_id, limit=3, path=None):
+    """Atomically consume one unsuccessful/unrelated chat attempt."""
+    with _connect(path) as con:
+        con.execute("INSERT OR IGNORE INTO customer_chat_attempts(session_id,attempts_used) VALUES(?,0)", (session_id,))
+        con.execute("UPDATE customer_chat_attempts SET attempts_used=attempts_used+1,updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND attempts_used<?", (session_id, limit))
+        row=con.execute("SELECT attempts_used FROM customer_chat_attempts WHERE session_id=?", (session_id,)).fetchone()
+        used=int(row['attempts_used'])
+        return {"used":used,"remaining":max(0,limit-used),"exhausted":used>=limit}
+
+
+def customer_orders(table_number, session_id, path=None):
+    if not get_customer_session(session_id, table_number, path): return None
+    with _connect(path) as con:
+        rows=con.execute("SELECT o.id,o.status,o.total_amount,o.created_at FROM orders_v2 o JOIN restaurant_tables t ON t.id=o.table_id WHERE t.table_number=? AND o.status NOT IN ('served','cancelled') ORDER BY o.created_at DESC", (table_number,)).fetchall()
+        result=[]
+        for row in rows:
+            item=dict(row)
+            item['items']=[dict(x) for x in con.execute("SELECT item_name,quantity,unit_price FROM order_items WHERE order_id=?",(item['id'],))]
+            result.append(item)
+        return result
+
+
+def cancel_customer_order(order_id, table_number, session_id, path=None):
+    """Cancel only a confirmed order, releasing each reservation exactly once."""
+    with _connect(path) as con:
+        con.execute("BEGIN IMMEDIATE")
+        session=con.execute("SELECT cs.id FROM customer_sessions cs JOIN restaurant_tables t ON t.id=cs.table_id WHERE cs.id=? AND t.table_number=?",(session_id,table_number)).fetchone()
+        if not session: raise ValueError('Customer session does not match this table')
+        order=con.execute("SELECT o.id,o.status FROM orders_v2 o JOIN restaurant_tables t ON t.id=o.table_id WHERE o.id=? AND t.table_number=?",(order_id,table_number)).fetchone()
+        if not order: raise ValueError('Order not found for this table')
+        if order['status'] != 'confirmed':
+            raise ValueError('This order can no longer be cancelled because it is already being prepared or has progressed.')
+        reservations=con.execute("SELECT id,menu_item_id,quantity FROM stock_reservations WHERE order_id=? AND status='reserved'",(order_id,)).fetchall()
+        if not reservations: raise ValueError('No releasable stock reservation was found for this order')
+        for r in reservations:
+            con.execute("UPDATE menu_items SET stock_quantity=stock_quantity+?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(r['quantity'],r['menu_item_id']))
+            con.execute("INSERT INTO inventory_transactions(menu_item_id,quantity_change,reason,order_id) VALUES(?,?,'customer order cancellation',?)",(r['menu_item_id'],r['quantity'],order_id))
+            con.execute("UPDATE stock_reservations SET status='released' WHERE id=? AND status='reserved'",(r['id'],))
+        con.execute("UPDATE orders_v2 SET status='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='confirmed'",(order_id,))
+        active=con.execute("SELECT 1 FROM orders_v2 o JOIN restaurant_tables t ON t.id=o.table_id WHERE t.table_number=? AND o.status IN ('confirmed','preparing','ready') LIMIT 1",(table_number,)).fetchone()
+        if not active: con.execute("UPDATE restaurant_tables SET status='available' WHERE table_number=?",(table_number,))
+        return get_order(order_id,con=con)
