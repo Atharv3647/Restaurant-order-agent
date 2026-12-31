@@ -56,6 +56,14 @@
     .chat form { display: flex; gap: 8px; }
     .chat input { flex: 1; min-width: 0; }
     .msg { padding: 10px; margin: 8px 0; border-radius: 8px; background: #f2f5f1; white-space: pre-wrap; }
+    .chat-thread { display: flex; flex-direction: column; gap: 12px; max-height: 440px; overflow-y: auto; padding: 14px; margin: 12px 0; border: 1px solid var(--line); border-radius: 12px; background: #fbfcfb; }
+    .bubble { max-width: min(82%, 680px); padding: 11px 14px; border-radius: 15px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+    .bubble.user { align-self: flex-start; background: #e8edf5; color: #1d2d44; border-bottom-left-radius: 4px; }
+    .bubble.assistant { align-self: flex-end; background: #e4f1e8; color: #173d30; border-bottom-right-radius: 4px; }
+    .bubble .who { display: block; font-size: 11px; font-weight: 700; opacity: .68; margin-bottom: 4px; }
+    .chat form { align-items: stretch; }
+    .chat form input { border-radius: 22px; padding-left: 16px; }
+    .chat form button { border-radius: 22px; min-width: 82px; }
 
     @media (max-width: 700px) {
       .layout { grid-template-columns: 1fr; }
@@ -96,7 +104,9 @@
         <input id="message" aria-label="Your order" placeholder="Type your order…" required>
         <button type="submit" id="send">Send</button>
       </form>
-      <div id="chat-result" aria-live="polite"></div>
+      <div id="chat-thread" class="chat-thread" aria-live="polite" aria-label="Conversation">
+        <div class="bubble assistant"><span class="who">Restaurant assistant</span>Hi! I can help you explore the menu, answer questions about listed dishes, suggest food, and prepare an order for your confirmation.</div>
+      </div>
       <p id="attempts" class="muted" aria-live="polite">Unrelated or rejected requests use one of 3 attempts.</p>
     </section>
 
@@ -111,6 +121,8 @@
     const $ = (id) => document.getElementById(id);
     let menu = [];
     let cart = {}; // dish id -> quantity
+    let chatHistory = [];
+    let pendingItems = [];
 
     async function api(url, options = {}) {
       const response = await fetch(url, {
@@ -146,6 +158,7 @@
           <img src="${esc(dish.image_path || '')}" onerror="this.style.visibility='hidden'" alt="">
           <h3>${esc(dish.name)}</h3>
           <div class="muted">${esc(dish.category)} · ${dish.stock_quantity} available</div>
+          ${dish.description ? `<p class="muted">${esc(dish.description)}</p>` : ''}
           <div class="card-foot">
             <strong>${money(dish.price)}</strong>
             <button type="button" onclick="change(${dish.id}, 1)"
@@ -246,29 +259,59 @@
       }
     }
 
+    function appendChatMessage(role, content) {
+      const bubble = document.createElement('div');
+      bubble.className = `bubble ${role}`;
+      const who = document.createElement('span');
+      who.className = 'who';
+      who.textContent = role === 'user' ? 'You' : 'Restaurant assistant';
+      const body = document.createElement('span');
+      body.textContent = content;
+      bubble.append(who, body);
+      $('chat-thread').appendChild(bubble);
+      $('chat-thread').scrollTop = $('chat-thread').scrollHeight;
+    }
+
     async function sendMessage(event) {
       event.preventDefault();
+      const text = $('message').value.trim();
+      if (!text) return;
       $('send').disabled = true;
-      $('chat-result').textContent = 'Thinking…';
+      $('message').disabled = true;
+      appendChatMessage('user', text);
+      chatHistory.push({ role: 'user', content: text });
+      $('message').value = '';
+      const thinking = document.createElement('div');
+      thinking.className = 'bubble assistant';
+      thinking.textContent = 'Thinking…';
+      $('chat-thread').appendChild(thinking);
+      $('chat-thread').scrollTop = $('chat-thread').scrollHeight;
 
       try {
         const reply = await api(`/api/customer/chat/${tableNo()}`, {
           method: 'POST',
-          body: JSON.stringify({ text: $('message').value }),
+          body: JSON.stringify({ text, history: chatHistory, pending_items: pendingItems }),
         });
-        $('chat-result').innerHTML =
-          `<div class="msg ${reply.accepted ? '' : 'error'}">${esc(reply.message)}</div>`;
-        if (reply.attempts_remaining !== undefined) $('attempts').textContent = `${reply.attempts_remaining} of 3 order attempts remaining.`;
+        thinking.remove();
+        appendChatMessage('assistant', reply.message || 'Could you tell me a little more?');
+        chatHistory.push({ role: 'assistant', content: reply.message || '' });
+        if (reply.kind === 'draft') pendingItems = reply.pending_items || [];
+        if (reply.clear_pending || reply.kind === 'cancelled_draft') pendingItems = [];
         if (reply.accepted) {
-          $('message').value = '';
+          pendingItems = [];
           await Promise.all([loadMenu(), loadCustomerOrders()]).catch(console.error);
-        } else if (reply.kind === 'recommendation') {
-          // Recommendations come from the live menu; they do not consume an order attempt.
+        }
+        if (reply.attempts_remaining !== undefined) {
+          $('attempts').textContent = `${reply.attempts_remaining} of 3 order attempts remaining.`;
         }
       } catch (error) {
-        $('chat-result').textContent = error.message;
+        thinking.remove();
+        appendChatMessage('assistant', `Sorry, I couldn't process that just now. ${error.message}`);
+        chatHistory.push({ role: 'assistant', content: error.message });
       } finally {
         $('send').disabled = false;
+        $('message').disabled = false;
+        $('message').focus();
       }
     }
 
