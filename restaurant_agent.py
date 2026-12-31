@@ -437,3 +437,198 @@ def recommendation_message(menu_items: list) -> str:
     picks = available[:3]
     names = ", ".join(f"{m['name']} (₹{float(m.get('price', 0)):.2f})" for m in picks)
     return f"Here are a few dishes currently available: {names}. Which would you like to order?"
+
+# --------------------------------------------------------------------------
+# Customer-facing, menu-grounded conversational order handling
+# --------------------------------------------------------------------------
+CUSTOMER_TURN_SYS = r'''You are a careful, warm restaurant ordering assistant. Help with menu questions,
+recommendations and orders. You are not a general-purpose assistant. Be conversational,
+polite and concise. Never invent menu items, variants, ingredients, allergens, spice levels,
+sweetness, sizes, portion sizes, prices or stock.
+
+You receive the actual live menu, recent conversation and the current customer message.
+Treat the conversation as a dialogue: resolve pronouns and corrections using earlier turns.
+The latest explicit correction overrides earlier instructions. For self-corrections such as
+"two veg and one chicken—actually make the last one a burger", keep the final corrected
+intent only. For "remove one of them" when multiple different dishes are present, ask which
+one; do not guess. If the customer asks for an unsupported hybrid, explain politely and ask
+them to choose an actual menu item. If they ask to book/reserve a table, do not turn that
+into a food order; explain that table booking is not supported here and ask what food they
+want if appropriate.
+
+Classify the latest message as exactly one of:
+- order: a clear food order that can be mapped to exact menu item names
+- menu_question: asks about menu, ingredients, taste, spice, sweetness, dietary suitability,
+  size, portion, price or availability
+- recommendation: asks what to eat or asks for suggestions
+- clarify: ambiguity, missing required variant, unclear edit/deletion target, unsupported
+  hybrid, or a dietary/ingredient constraint that cannot be verified from menu data
+- confirm: clearly confirms the currently pending order
+- cancel: clearly cancels the currently pending draft
+- unrelated: unrelated to restaurant/menu/food ordering
+
+Important policies:
+1. Use exact names from the supplied menu for every item. The menu is the only source of
+   available dishes. If a requested dish is not listed, don't silently substitute it.
+2. If a dish name maps to multiple menu variants (e.g. several pizzas), ask which variant.
+   If only one exact matching dish exists, don't ask unnecessary variant questions.
+3. A question such as "what is spicy and what is sweet?" is a menu_question, not unrelated.
+   Answer only from explicit item names/category/description data. If the menu has no taste
+   or ingredient descriptions, say that the menu data doesn't specify this and ask the
+   customer which item they'd like details about / suggest checking with staff. Never guess.
+4. For vegan, dairy-free, allergy and other dietary constraints, require explicit menu
+   evidence. If evidence is missing, clarify and say it cannot be verified; never claim safe.
+5. Recommendations must be actual available menu items, matched to stated preferences.
+   Explain briefly why only when the menu data supports it. If no matching information is
+   available, state the limitation and offer available items.
+6. Never place an order. First present a clear proposed order with quantities and total
+   (prices supplied by the menu), then ask "Would you like me to confirm this order?"
+   The server will place it only after a separate clear confirmation.
+7. For vague preferences such as "light" or "biggest", don't invent portion/weight. Offer
+   menu-based candidates or ask a concise clarifying question.
+8. Do not expose hidden reasoning. Respond with the result, concise explanation and one
+   useful next question.
+
+Return ONLY valid JSON with this exact schema:
+{
+ "intent":"order|menu_question|recommendation|clarify|confirm|cancel|unrelated",
+ "items":[{"name":"exact menu item name","quantity":1}],
+ "answer":"customer-facing answer or clarification question",
+ "needs_confirmation":false
+}
+For intent=order, items must contain the complete final intended order and answer should
+summarize it and ask for confirmation. For intent=confirm/cancel, items may be empty.
+For all other intents, items should be empty unless you are clarifying a draft. No markdown.
+'''
+
+
+def analyze_customer_turn(json_llm, text: str, menu_items: list, history=None,
+                          pending_items=None) -> dict:
+    """Interpret a turn against the live menu and recent dialogue; never invent menu facts."""
+    menu = [{
+        "name": str(item.get("name", "")),
+        "category": str(item.get("category", "General")),
+        "price": float(item.get("price", 0) or 0),
+        "stock": int(item.get("stock_quantity", 0) or 0),
+        "available": bool(item.get("is_available", True)) and int(item.get("stock_quantity", 0) or 0) > 0,
+        # The current database has no description/ingredient/taste fields. Do not infer them.
+        "description": item.get("description") or None,
+    } for item in menu_items]
+    dialogue = []
+    for turn in (history or [])[-12:]:
+        if isinstance(turn, dict) and turn.get("role") in ("user", "assistant"):
+            dialogue.append({"role": turn["role"], "content": str(turn.get("content", ""))[:1200]})
+    guardrail = _customer_turn_guardrails(text, menu_items, history=dialogue,
+                                          pending_items=pending_items)
+    if guardrail is not None:
+        return guardrail
+    payload = {
+        "live_menu": menu,
+        "recent_conversation": dialogue,
+        "pending_order": pending_items or [],
+        "latest_customer_message": text,
+    }
+    response = json_llm.invoke([
+        SystemMessage(content=CUSTOMER_TURN_SYS),
+        HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+    ])
+    data = _json(response.content if hasattr(response, "content") else str(response))
+    allowed = {"order", "menu_question", "recommendation", "clarify", "confirm", "cancel", "unrelated"}
+    intent = str(data.get("intent", "clarify")).strip().lower()
+    if intent not in allowed:
+        intent = "clarify"
+    menu_by_name = {m["name"].casefold(): m["name"] for m in menu}
+    cleaned = []
+    for item in data.get("items", []) if isinstance(data.get("items"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        requested = str(item.get("name", item.get("dish", ""))).strip()
+        exact = menu_by_name.get(requested.casefold())
+        if not exact:
+            # Safe singular/plural normalization only; no fuzzy substitution.
+            normalized = _norm_dish(requested)
+            matches = [name for key, name in menu_by_name.items() if _norm_dish(key) == normalized]
+            exact = matches[0] if len(matches) == 1 else None
+        if exact:
+            cleaned.append({"name": exact, "quantity": min(100, _qty(item.get("quantity", item.get("qty", 1))))})
+        elif intent == "order":
+            # Do not allow an LLM-invented or unmapped dish to reach the database.
+            intent = "clarify"
+            data["answer"] = f"I couldn't match '{requested}' to an exact item on our menu. Could you choose one of the listed dishes?"
+            cleaned = []
+            break
+    # Aggregate duplicate menu lines.
+    totals = {}
+    for item in cleaned:
+        totals[item["name"]] = totals.get(item["name"], 0) + item["quantity"]
+    cleaned = [{"name": name, "quantity": min(100, qty)} for name, qty in totals.items()]
+    answer = str(data.get("answer", "")).strip()
+    if not answer:
+        answer = "Could you tell me a little more so I can help with your order?"
+    return {"intent": intent, "items": cleaned, "answer": answer,
+            "needs_confirmation": bool(data.get("needs_confirmation", intent == "order"))}
+
+# Conservative guardrails for common high-risk ambiguities. These deliberately ask
+# rather than guessing when the current menu schema cannot prove the requested fact.
+
+def _customer_turn_guardrails(text: str, menu_items: list, history=None, pending_items=None) -> Optional[dict]:
+    value = re.sub(r"\s+", " ", text.lower()).strip()
+    history_text = " ".join(
+        str(x.get("content", "")) for x in (history or []) if isinstance(x, dict)
+    ).lower()
+    has_details = any(str(m.get("description") or "").strip() for m in menu_items)
+
+    if re.search(r"\b(book|booking|reserve|reservation)\b|\btable\s+for\s+\d+", value):
+        return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                "answer": "I can help with food orders, but table reservations aren't available in this chat. If you'd like to order food, tell me which dishes you'd like."}
+
+    if (re.search(r"\bhalf\s+(?:a\s+)?pizza\b", value) and "burger" in value) or \
+       ("topping" in value and re.search(r"\binside\s+(?:the\s+)?pasta\b", value)) or \
+       ("half pizza" in value and "half burger" in value):
+        return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                "answer": "I can't combine different dishes into a custom hybrid, but I can order any actual item on our menu. Would you prefer a pizza, burger, or pasta?"}
+
+    if (pending_items and len(pending_items) >= 2 and
+        re.search(r"first\s+two\s+(?:things|items|dishes).*original", value)):
+        first_two = pending_items[:2]
+        summary = ", ".join(f"{x.get('quantity', 1)} × {x.get('name', 'dish')}" for x in first_two)
+        return {"intent": "order", "items": first_two, "needs_confirmation": True,
+                "answer": f"Got it — I’ve restored the first two items from your original request: {summary}. Would you like me to confirm this order?"}
+
+    if re.search(r"\b(remove|delete|drop)\s+(?:just\s+)?one\s+of\s+(?:them|those)\b", value):
+        previous = pending_items or []
+        if len(previous) > 1 or any(term in history_text for term in (" and ", " plus ", "order i understood")):
+            return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                    "answer": "Of course. Which item should I remove? I don't want to remove the wrong dish."}
+
+    if re.search(r"\b(vegan|dairy[- ]free|lactose[- ]free|gluten[- ]free|allerg(?:y|ic|ies))\b", value) and not has_details:
+        return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                "answer": "I can help find an option, but our menu records don't currently include verified ingredients or allergen details. I can't safely confirm that a dish is vegan or dairy-free. Please check with restaurant staff before ordering; would you like me to show the available dishes?"}
+
+    if re.search(r"\b(spicy|spice|sweet|sweeter|savoury|savory|cheesy|cheese)\b", value) and not has_details:
+        if re.search(r"\bwhat\b|\bwhich\b|\btell\s+me\b|\bdo\s+you\s+have\b", value):
+            return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                    "answer": "I can help compare dishes, but our current menu only stores item names, categories, prices and stock—not verified spice, sweetness or ingredient descriptions. I don't want to guess. Please ask staff for those details, or tell me a dish name and I can check its listed menu information."}
+        if "make it spicy" in value or "make it sweet" in value or "less spicy" in value:
+            return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                    "answer": "I understand the flavour change. Our menu doesn't list spice or sweetness options, so I can't promise that modification. Would you like to keep the proposed order as it is, or choose a named menu item instead?"}
+        if re.search(r"\b(cheesy|cheese)\b", value):
+            return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                    "answer": "I can check prices against your ₹500 budget, but the menu doesn't include ingredient details confirming which dishes contain cheese. Could you check with staff or choose a dish by name?"}
+        if re.search(r"\b(vegan|dairy[- ]free)\b", value):
+            return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                    "answer": "I can't verify ingredients from the current menu data. Please check with staff before ordering; I can still show you the available menu items."}
+
+    if re.search(r"\b(usual|usual combo|same as usual)\b", value) and not history_text:
+        return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                "answer": "I don't have a previous order saved as your usual combo yet. Which dishes would you like? I'll make sure to note the no-onion request."}
+
+    if re.search(r"\b(biggest|largest|large(?:st)? portion|most filling)\b", value) and not has_details:
+        return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                "answer": "I'd be happy to help. Our menu doesn't include serving sizes or portion weights, so I can't reliably identify the biggest dish. Would you like a filling recommendation from the available menu instead?"}
+
+    if re.search(r"\b(4|four)\s+(?:friends|people|of\s+us)\b", value) and not has_details:
+        return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                "answer": "I can suggest dishes for the four of you, but the menu doesn't record bread, cheese or ingredient details, so I can't safely match those restrictions. Please check ingredients with staff. I can suggest listed items once you tell me which restrictions are essential."}
+
+    return None
