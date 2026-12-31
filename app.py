@@ -61,6 +61,7 @@ class LoginBody(BaseModel):
 class MenuBody(BaseModel):
     name: str = Field(min_length=1,max_length=100)
     category: str = Field(default='General',max_length=60)
+    description: str = Field(default='',max_length=1200)
     stock_quantity: int = Field(default=0,ge=0)
     price: float = Field(default=0,ge=0)
     is_available: bool = True
@@ -217,50 +218,103 @@ def customer_cancel_order(table_number: int, order_id: int, request: Request):
 
 @app.post('/api/customer/chat/{table_number}')
 def customer_chat(table_number: int, body: dict, request: Request):
-    """Single-pass chat endpoint: no graph loop; enforce session attempt and stock rules."""
-    text = str(body.get('text','')).strip()
-    if not text: raise HTTPException(status_code=400, detail='Please enter a message')
-    session_id=request.cookies.get('restaurant_session')
-    if not db.get_customer_session(session_id,table_number):
-        raise HTTPException(status_code=403,detail='Select your table to start a customer session')
-
-    # Recommendations are generated from the live, available menu; no LLM or embedding call.
-    from restaurant_agent import is_recommendation_request as is_recommendation, recommendation_message
-    if is_recommendation(text):
-        menu_items=db.list_menu(include_unavailable=False)
-        return {'accepted':False,'kind':'recommendation','message':recommendation_message(menu_items),
-                'recommendations':[{'name':m['name'],'price':m['price'],'stock_quantity':m['stock_quantity']} for m in menu_items[:3]],
-                'attempts_remaining':max(0,3-db.get_chat_attempts(session_id))}
+    """Menu-grounded conversational endpoint. Orders are staged and require confirmation."""
+    text = str(body.get('text', '')).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail='Please enter a message')
+    session_id = request.cookies.get('restaurant_session')
+    if not db.get_customer_session(session_id, table_number):
+        raise HTTPException(status_code=403, detail='Select your table to start a customer session')
 
     try:
-        from restaurant_agent import default_llm, parse_order
-        items = parse_order(default_llm(), text)
+        from restaurant_agent import analyze_customer_turn, default_llm
+        menu_items = db.list_menu(include_unavailable=True)
+        history = body.get('history', [])
+        pending_items = body.get('pending_items', [])
+        result = analyze_customer_turn(default_llm(format='json'), text, menu_items,
+                                       history=history, pending_items=pending_items)
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f'AI order extraction is unavailable. Check Ollama and its configured proxy: {e}')
+        raise HTTPException(status_code=503, detail=(
+            'The restaurant assistant is temporarily unavailable. Please try again in a moment. '
+            f'Diagnostic: {type(e).__name__}: {e}'
+        ))
 
-    if not items:
-        state=db.consume_chat_attempt(session_id,3)
-        if state['exhausted']:
-            message='I can only help with restaurant orders. You have used all 3 order attempts for this table session. Please ask the restaurant staff for help.'
-        else:
-            message=f"Sorry, I'm only able to help with restaurant orders. You have {state['remaining']} of 3 order attempts remaining. You can ask me about the menu or place a food order."
-        return {'accepted':False,'kind':'unrelated','message':message,'attempts_remaining':state['remaining'],'attempts_used':state['used']}
+    intent = result['intent']
+    attempts_remaining = max(0, 3 - db.get_chat_attempts(session_id))
 
-    try:
-        order = db.create_order(table_number, items)
-        return {'accepted':True,'order':order,'message':f"Order #{order['id']} confirmed for Table {table_number}.",
-                'attempts_remaining':max(0,3-db.get_chat_attempts(session_id))}
-    except ValueError as e:
-        state=db.consume_chat_attempt(session_id,3)
-        menu_items=db.list_menu(include_unavailable=False)
-        suggestions=[m['name'] for m in menu_items[:3]]
-        message=str(e)
+    if intent == 'unrelated':
+        state = db.consume_chat_attempt(session_id, 3)
+        message = ("I'm here to help with our restaurant menu and food orders. "
+                   "I can't help with unrelated topics. Please ask me about a dish or an order.")
         if state['exhausted']:
-            message += ' You have used all 3 order attempts for this table session. Please ask the restaurant staff for help.'
+            message += ' You have used all 3 order attempts for this table session; please ask restaurant staff for help.'
         else:
             message += f" You have {state['remaining']} of 3 order attempts remaining."
-        return {'accepted':False,'kind':'stock_error','message':message,'suggestions':suggestions,
-                'attempts_remaining':state['remaining'],'attempts_used':state['used']}
+        return {'accepted': False, 'kind': 'unrelated', 'message': message,
+                'attempts_remaining': state['remaining']}
+
+    if intent == 'confirm':
+        if not isinstance(pending_items, list) or not pending_items:
+            return {'accepted': False, 'kind': 'clarify',
+                    'message': "I don't have a pending order to confirm yet. Tell me what you'd like to order.",
+                    'attempts_remaining': attempts_remaining}
+        try:
+            # Re-map names to the current live menu; create_order rechecks stock atomically.
+            order = db.create_order(table_number, pending_items)
+            return {'accepted': True, 'kind': 'confirmed', 'order': order,
+                    'message': f"Your order #{order['id']} is confirmed for Table {table_number}. Thank you!",
+                    'attempts_remaining': attempts_remaining}
+        except ValueError as e:
+            state = db.consume_chat_attempt(session_id, 3)
+            return {'accepted': False, 'kind': 'stock_error', 'message':
+                    f"I couldn't confirm that order because stock changed: {e}. Please choose another available item.",
+                    'attempts_remaining': state['remaining']}
+
+    if intent == 'cancel':
+        return {'accepted': False, 'kind': 'cancelled_draft',
+                'message': 'No problem — I have cleared that proposed order. What would you like instead?',
+                'clear_pending': True, 'attempts_remaining': attempts_remaining}
+
+    if intent in ('menu_question', 'recommendation', 'clarify'):
+        return {'accepted': False, 'kind': intent, 'message': result['answer'],
+                'recommendations': [m['name'] for m in menu_items
+                                    if m.get('is_available') and int(m.get('stock_quantity', 0)) > 0][:3]
+                                    if intent == 'recommendation' else [],
+                'attempts_remaining': attempts_remaining}
+
+    if intent == 'order':
+        items = result['items']
+        if not items:
+            return {'accepted': False, 'kind': 'clarify',
+                    'message': 'I want to get this right. Which exact dishes from our menu would you like?',
+                    'attempts_remaining': attempts_remaining}
+        by_name = {m['name'].casefold(): m for m in menu_items}
+        unavailable = []
+        total = 0.0
+        for item in items:
+            menu_item = by_name.get(item['name'].casefold())
+            if not menu_item or not menu_item.get('is_available') or int(menu_item.get('stock_quantity', 0)) < item['quantity']:
+                available = int(menu_item.get('stock_quantity', 0)) if menu_item else 0
+                unavailable.append(f"{item['name']}: requested {item['quantity']}, available {available}")
+            else:
+                total += float(menu_item.get('price', 0)) * item['quantity']
+        if unavailable:
+            state = db.consume_chat_attempt(session_id, 3)
+            available_names = [m['name'] for m in menu_items
+                               if m.get('is_available') and int(m.get('stock_quantity', 0)) > 0][:4]
+            return {'accepted': False, 'kind': 'stock_error',
+                    'message': 'I can’t reserve that combination right now: ' + '; '.join(unavailable) +
+                               '. No items were reserved. Available options include: ' +
+                               (', '.join(available_names) if available_names else 'none at the moment') + '.',
+                    'suggestions': available_names, 'attempts_remaining': state['remaining']}
+        lines = ', '.join(f"{x['quantity']} × {x['name']}" for x in items)
+        return {'accepted': False, 'kind': 'draft', 'pending_items': items,
+                'message': f"Here's the order I understood: {lines}. Estimated total: ₹{total:.2f}. Would you like me to confirm this order? You can also tell me what you'd like to change.",
+                'attempts_remaining': attempts_remaining}
+
+    return {'accepted': False, 'kind': 'clarify',
+            'message': 'Could you rephrase that? I can answer menu questions, suggest dishes, or help place an order.',
+            'attempts_remaining': attempts_remaining}
 
 
 @app.get('/health')

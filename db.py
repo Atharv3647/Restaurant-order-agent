@@ -41,6 +41,7 @@ def init(path=None):
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL COLLATE NOCASE UNIQUE,
             category TEXT NOT NULL DEFAULT 'General',
+            description TEXT NOT NULL DEFAULT '',
             stock_quantity INTEGER NOT NULL DEFAULT 0 CHECK(stock_quantity >= 0),
             price REAL NOT NULL DEFAULT 0 CHECK(price >= 0),
             image_path TEXT,
@@ -115,6 +116,10 @@ def init(path=None):
         CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
         CREATE INDEX IF NOT EXISTS idx_inventory_item ON inventory_transactions(menu_item_id);
         """)
+        # Backward-compatible migration for databases created before menu descriptions.
+        menu_columns = {row['name'] for row in con.execute("PRAGMA table_info(menu_items)")}
+        if 'description' not in menu_columns:
+            con.execute("ALTER TABLE menu_items ADD COLUMN description TEXT NOT NULL DEFAULT ''")
         # One-time, idempotent migration from the original menu table.
         for row in con.execute("SELECT dish, stock FROM menu").fetchall():
             con.execute("""INSERT OR IGNORE INTO menu_items(name, category, stock_quantity)
@@ -142,9 +147,9 @@ def get_menu_item(item_id, path=None):
 
 def create_menu_item(data, path=None):
     with _connect(path) as con:
-        cur = con.execute("""INSERT INTO menu_items(name,category,stock_quantity,price,image_path,is_available,low_stock_threshold)
-            VALUES(?,?,?,?,?,?,?)""", (data['name'].strip(), data.get('category','General').strip(),
-            int(data.get('stock_quantity',0)), float(data.get('price',0)), data.get('image_path'),
+        cur = con.execute("""INSERT INTO menu_items(name,category,description,stock_quantity,price,image_path,is_available,low_stock_threshold)
+            VALUES(?,?,?,?,?,?,?,?)""", (data['name'].strip(), data.get('category','General').strip(),
+            str(data.get('description','')).strip(), int(data.get('stock_quantity',0)), float(data.get('price',0)), data.get('image_path'),
             int(data.get('is_available',True)), int(data.get('low_stock_threshold',5))))
         item_id = cur.lastrowid
         if int(data.get('stock_quantity',0)):
@@ -154,7 +159,7 @@ def create_menu_item(data, path=None):
 
 
 def update_menu_item(item_id, data, path=None):
-    allowed = {'name','category','stock_quantity','price','image_path','is_available','low_stock_threshold'}
+    allowed = {'name','category','description','stock_quantity','price','image_path','is_available','low_stock_threshold'}
     with _connect(path) as con:
         old = con.execute("SELECT * FROM menu_items WHERE id=?", (item_id,)).fetchone()
         if not old:
@@ -162,6 +167,7 @@ def update_menu_item(item_id, data, path=None):
         values = {k:v for k,v in data.items() if k in allowed}
         if 'name' in values: values['name'] = str(values['name']).strip()
         if 'category' in values: values['category'] = str(values['category']).strip()
+        if 'description' in values: values['description'] = str(values['description']).strip()
         if 'is_available' in values: values['is_available'] = int(bool(values['is_available']))
         if 'stock_quantity' in values:
             qty = int(values['stock_quantity'])
