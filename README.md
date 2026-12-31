@@ -212,3 +212,11 @@ At the top of `restaurant_agent.py`:
 -The web app handles one order at a time, for one user
 
 
+## Customer chat, recommendations and cancellation updates
+
+- Customer chat uses a single HTTP request per message (it does not run the legacy interactive LangGraph input loop).
+- Unrelated messages and rejected stock requests consume one of three attempts per customer/table session. Switching tables starts a fresh attempt counter.
+- Menu/recommendation requests are answered from the live available SQLite menu and do not call the LLM or consume an attempt.
+- LLM extraction has a 4.5-second request timeout. This is a timeout guard, not a guarantee that every local-model response completes within five seconds.
+- Customers can view active orders and cancel an order while its status is `confirmed`. Cancellation releases stock reservations in one SQLite transaction and is idempotency-protected; orders already `preparing`, `ready`, or `served` cannot be cancelled through the customer endpoint.
+- After cancellation, the customer can submit a replacement order.
