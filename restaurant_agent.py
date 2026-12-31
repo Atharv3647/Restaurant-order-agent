@@ -73,6 +73,7 @@ def initial_state() -> OrderState:
 # --------------------------------------------------------------------------
 def default_llm(**kwargs):
     from langchain_ollama import ChatOllama
+    kwargs.setdefault("request_timeout", 4.5)
     return ChatOllama(model=LLM_MODEL, temperature=0,
                       base_url="http://127.0.0.1:8001", **kwargs)
 
@@ -209,7 +210,7 @@ def build_graph(llm=None, embeddings=None, db_path=None):
     def read_input(config: RunnableConfig) -> str:
         fn: Callable[[str], str] = cfg_get(config, "get_input", lambda p: input("\nYou: "))
         text = fn("")
-        while text.strip().lower().rstrip("?.!") in MENU_REQUESTS:  # free: costs no retry
+        if text.strip().lower().rstrip("?.!") in MENU_REQUESTS:  # one menu response; no unbounded input loop
             out(config, menu_text(db.get_menu(db_path)))
             text = fn("")
         return text
@@ -422,3 +423,17 @@ if __name__ == "__main__":
     app = build_graph()
     final = app.invoke(initial_state(), {"recursion_limit": 60})
     print("\nFINAL RESULT:", final["final_result"], "| reason:", final["failure_reason"] or "-")
+
+def is_recommendation_request(text: str) -> bool:
+    value = text.lower()
+    triggers = ("recommend", "suggest", "what should i eat", "what can i eat", "what do you recommend", "show menu", "what is on the menu", "what's on the menu", "menu please")
+    return any(term in value for term in triggers)
+
+
+def recommendation_message(menu_items: list) -> str:
+    available = [m for m in menu_items if m.get("is_available") and int(m.get("stock_quantity", 0)) > 0]
+    if not available:
+        return "Sorry, everything on our menu is currently unavailable. Please check again shortly."
+    picks = available[:3]
+    names = ", ".join(f"{m['name']} (₹{float(m.get('price', 0)):.2f})" for m in picks)
+    return f"Here are a few dishes currently available: {names}. Which would you like to order?"
