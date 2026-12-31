@@ -176,7 +176,7 @@ function openForm(item) {
   $('form-title').textContent = item ? 'Edit food item' : 'Add food item';
 
   if (item) {
-    for (const key of ['name', 'category', 'stock_quantity', 'price', 'low_stock_threshold']) {
+    for (const key of ['name', 'category', 'description', 'stock_quantity', 'price', 'low_stock_threshold']) {
       form.elements[key].value = item[key];
     }
   }
@@ -196,6 +196,7 @@ async function saveItem(event) {
   const body = {
     name: fields.name.value,
     category: fields.category.value,
+    description: fields.description.value,
     stock_quantity: Number(fields.stock_quantity.value),
     price: Number(fields.price.value),
     low_stock_threshold: Number(fields.low_stock_threshold.value),
