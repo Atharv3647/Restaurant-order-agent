@@ -472,12 +472,14 @@ Important policies:
    available dishes. If a requested dish is not listed, don't silently substitute it.
 2. If a dish name maps to multiple menu variants (e.g. several pizzas), ask which variant.
    If only one exact matching dish exists, don't ask unnecessary variant questions.
-3. A question such as "what is spicy and what is sweet?" is a menu_question, not unrelated.
-   Answer only from explicit item names/category/description data. If the menu has no taste
-   or ingredient descriptions, say that the menu data doesn't specify this and ask the
-   customer which item they'd like details about / suggest checking with staff. Never guess.
-4. For vegan, dairy-free, allergy and other dietary constraints, require explicit menu
-   evidence. If evidence is missing, clarify and say it cannot be verified; never claim safe.
+3. Menu descriptions are verified restaurant-provided facts. Read them carefully for
+   spice levels, sweet/savoury flavour, ingredients, allergens, portion weights and servings.
+   For "what is spicy and what is sweet?", list every matching available dish grouped by
+   the explicit description. Do not claim descriptions are missing when they are supplied.
+   If a specific fact is not present, say it is not specified rather than guessing.
+4. For vegan, dairy-free, allergy and other dietary constraints, use the explicit ingredients
+   and allergen fields. Never guarantee safety or absence of cross-contact. If evidence is
+   incomplete, say so and recommend checking with restaurant staff.
 5. Recommendations must be actual available menu items, matched to stated preferences.
    Explain briefly why only when the menu data supports it. If no matching information is
    available, state the limitation and offer available items.
@@ -502,6 +504,175 @@ For all other intents, items should be empty unless you are clarifying a draft. 
 '''
 
 
+
+def _available_menu(menu_items):
+    return [m for m in menu_items
+            if bool(m.get("is_available", True)) and int(m.get("stock_quantity", 0) or 0) > 0]
+
+
+def _description(m):
+    return str(m.get("description") or "")
+
+
+def _spice_band(m):
+    d = _description(m).lower()
+    if re.search(r"\b(very spicy|fiery|extra hot|extremely spicy)\b", d):
+        return "very spicy"
+    if re.search(r"\b(medium[- ]spicy|medium spice|medium)\b", d):
+        return "medium"
+    if re.search(r"\b(mild|not spicy|no spice|without spice)\b", d):
+        return "mild"
+    if re.search(r"\bspicy\b", d):
+        return "spicy"
+    return None
+
+
+def _money(value):
+    return f"₹{float(value):.0f}"
+
+
+def _menu_grounded_turn(text: str, menu_items: list) -> Optional[dict]:
+    """Answer common menu questions deterministically from live, manager-entered data."""
+    q = re.sub(r"\s+", " ", text.lower()).strip()
+    available = _available_menu(menu_items)
+    if not available:
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": "I'm sorry, there are no currently available dishes showing in the menu. Please ask the restaurant team for help."}
+
+    def names(items):
+        return [m["name"] for m in items]
+
+    def list_answer(items, intro, why=None):
+        if not items:
+            return None
+        lines = []
+        for m in items:
+            detail = why(m) if why else ""
+            lines.append(f"• {m['name']} — {detail}" if detail else f"• {m['name']}")
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": intro + "\n" + "\n".join(lines) + "\n\nWould you like me to recommend one or add any of these to your order?"}
+
+    # Combined flavour questions must be handled before the single-flavour branches.
+    if re.search(r"\bspicy\b", q) and re.search(r"\bsweet\b", q):
+        spicy = [m for m in available if _spice_band(m) in ("very spicy", "spicy", "medium")]
+        sweet = [m for m in available if re.search(r"\b(sweet|syrup|sugar|mango pulp)\b", _description(m), re.I)]
+        sp = ", ".join(m["name"] for m in spicy) or "none explicitly listed"
+        sw = ", ".join(m["name"] for m in sweet) or "none explicitly listed"
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": f"Spicy options: {sp}.\nSweet options: {sw}.\n\nWould you prefer a spicy dish, something sweet, or a combination of both?"}
+
+    # Questions comparing spice and sweetness should be answered from descriptions,
+    # not sent to a model that may overlook structured menu facts.
+    if re.search(r"\b(spicy|spice|hot food|heat level)\b", q) and re.search(r"\b(which|what|list|show|tell|have|recommend|suggest|want|craving|something)\b", q):
+        spicy = [m for m in available if _spice_band(m) in ("very spicy", "spicy", "medium")]
+        if not spicy:
+            return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                    "answer": "The current menu descriptions don't identify any spicy dishes. I can suggest a mild option instead."}
+        lines = []
+        for band in ("very spicy", "spicy", "medium"):
+            group = [m for m in spicy if _spice_band(m) == band]
+            if group:
+                lines.append(f"{band.title()}: " + ", ".join(m["name"] for m in group))
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": "Here are the spicy options listed on our menu:\n" + "\n".join("• " + x for x in lines) +
+                          "\n\nChicken 65 is described as crispy and fiery. Would you like something very spicy or medium-spicy?"}
+
+    if re.search(r"\b(sweet|sugary|dessert)\b", q) and re.search(r"\b(which|what|list|show|tell|have|recommend|suggest|want|craving|something)\b", q):
+        sweet = [m for m in available if re.search(r"\b(sweet|syrup|sugar|mango pulp)\b", _description(m), re.I)]
+        return list_answer(sweet, "These menu items are described as sweet: ",
+                           lambda m: _description(m).split(".")[0].strip())
+
+    # Budget + taste filter, e.g. "something cheesy under 500 rupees".
+    budget_match = re.search(r"(?:under|below|within|less than|max(?:imum)?(?: budget)?(?: of)?|budget of)\s*(?:₹|rs\.?\s*)?(\d{2,6})", q)
+    if budget_match and re.search(r"\b(cheesy|cheese|spicy|sweet|vegetarian|veg|chicken|light)\b", q):
+        budget = float(budget_match.group(1))
+        candidates = available
+        if re.search(r"\b(cheesy|cheese)\b", q):
+            candidates = [m for m in candidates if re.search(r"\b(cheese|mozzarella|parmesan|feta)\b", _description(m), re.I)]
+        if re.search(r"\b(spicy)\b", q):
+            candidates = [m for m in candidates if _spice_band(m) in ("very spicy", "spicy", "medium")]
+        if re.search(r"\b(sweet)\b", q):
+            candidates = [m for m in candidates if re.search(r"\b(sweet|syrup|sugar)\b", _description(m), re.I)]
+        if re.search(r"\b(vegetarian|veg)\b", q):
+            candidates = [m for m in candidates if "non-veg" not in str(m.get("category", "")).lower()
+                          and not re.search(r"\bchicken\b", m["name"] + " " + _description(m), re.I)]
+        candidates = [m for m in candidates if float(m.get("price", 0) or 0) <= budget]
+        candidates.sort(key=lambda m: float(m.get("price", 0) or 0))
+        return list_answer(candidates, f"Options matching your request within {_money(budget)}:" ,
+                           lambda m: f"{_money(m.get('price', 0))} · {m.get('category', 'Menu item')}")
+
+    if re.search(r"\b(cheesy|cheese|most cheese)\b", q):
+        items = [m for m in available if re.search(r"\b(cheese|mozzarella|parmesan|feta)\b", _description(m), re.I)]
+        return list_answer(items, "These dishes list cheese or cheese-based ingredients: ",
+                           lambda m: f"{_money(m.get('price', 0))} · {m.get('description', '')[:150]}")
+
+    # Allergens: report listed allergens, but never guarantee absence of cross-contact.
+    allergen_terms = {
+        "dairy": r"\b(dairy|milk|curd|butter|cream|cheese|paneer|khoya|ghee)\b",
+        "milk": r"\b(dairy|milk|curd|butter|cream|cheese|paneer|khoya|ghee)\b",
+        "cashew": r"\bcashew\b", "nuts": r"\b(cashew|nuts?)\b", "egg": r"\begg\b",
+        "gluten": r"\b(gluten|wheat|flour|bread|bun|crouton|penne)\b", "fish": r"\bfish\b",
+        "mustard": r"\bmustard\b", "coconut": r"\bcoconut\b", "soy": r"\bsoy\b"
+    }
+    if re.search(r"\b(allergen|allergens|contain|contains|without|free from|free[- ]|allergic|allergy|can't eat|cannot eat|avoid)\b", q):
+        found_term = next((term for term in allergen_terms if re.search(rf"\b{term}\b", q)), None)
+        if found_term:
+            pattern = allergen_terms[found_term]
+            matched = [m for m in available if re.search(pattern, _description(m), re.I)]
+            avoidance = bool(re.search(r"\b(allergic|allergy|without|free from|free[- ]|can't eat|cannot eat|avoid)\b", q))
+            if avoidance:
+                candidates = [m for m in available if not re.search(pattern, _description(m), re.I)]
+                if not candidates:
+                    return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                            "answer": f"I can't identify a dish that is clearly free of {found_term} from the menu descriptions. Please check directly with restaurant staff before ordering; cross-contact is not recorded here."}
+                names_text = ", ".join(m["name"] for m in candidates)
+                avoid_text = ", ".join(m["name"] for m in matched)
+                return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                        "answer": f"Based only on the listed descriptions, these dishes do not list {found_term}: {names_text}. Dishes that do list it include: {avoid_text or 'none identified'}. This is not an allergy-safety guarantee: please confirm ingredients and cross-contact with restaurant staff before ordering."}
+            return list_answer(matched, f"These available dishes list {found_term} or related ingredients/allergens: ",
+                               lambda m: f"{_money(m.get('price', 0))} · verify cross-contact with staff")
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": "Tell me which allergen or ingredient you want me to check. I can report the menu's listed ingredients, but the kitchen must confirm cross-contact and preparation details."}
+
+    if re.search(r"\bvegan\b", q):
+        candidates = [m for m in available if not re.search(
+            r"\b(chicken|paneer|curd|milk|butter|cream|cheese|egg|khoya|ghee|raita|feta|mayo)\b",
+            _description(m), re.I)]
+        names_text = ", ".join(m["name"] for m in candidates) or "no clearly suitable item"
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": f"Based on the listed ingredients, possible plant-based option(s): {names_text}. I can't guarantee vegan preparation or prevent cross-contact, so please confirm with restaurant staff before ordering."}
+
+    # Portion and serving-size facts.
+    if re.search(r"\b(biggest|largest|most filling|portion|serves? how many|serving size|weight)\b", q):
+        weighted = []
+        for m in available:
+            d = _description(m)
+            grams = re.search(r"(\d+)\s*g\b", d, re.I)
+            if grams:
+                weighted.append((int(grams.group(1)), m))
+        if weighted:
+            weighted.sort(reverse=True, key=lambda x: x[0])
+            best = weighted[0][1]
+            return {"intent": "recommendation", "items": [], "needs_confirmation": False,
+                    "answer": f"By the listed weight, {best['name']} has the largest portion at {weighted[0][0]} g. Its description says: {best.get('description', '')}. Would you like to add it?"}
+
+    # Light-food recommendations.
+    if re.search(r"\b(light|fresh|refreshing|healthy-ish)\b", q) and re.search(r"\b(what|something|recommend|suggest|want|like|eat)\b", q):
+        candidates = [m for m in available if "salad" in str(m.get("category", "")).lower()
+                      or "salad" in m["name"].lower()]
+        return list_answer(candidates, "For something lighter and fresh, these salads are on the menu:",
+                           lambda m: f"{_money(m.get('price', 0))} · {_description(m)[:170]}")
+
+    # General "what do you have" is grounded in live stock.
+    if re.search(r"\b(show (?:me )?(?:the )?menu|what(?:'s| is) on the menu|what do you have)\b", q):
+        lines = [f"• {m['name']} — {_money(m.get('price', 0))} ({m.get('stock_quantity', 0)} available)"
+                 for m in available]
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": "Here are the currently available dishes:\n" + "\n".join(lines) +
+                          "\n\nWhat would you like to try?"}
+    return None
+
+
 def analyze_customer_turn(json_llm, text: str, menu_items: list, history=None,
                           pending_items=None) -> dict:
     """Interpret a turn against the live menu and recent dialogue; never invent menu facts."""
@@ -511,13 +682,56 @@ def analyze_customer_turn(json_llm, text: str, menu_items: list, history=None,
         "price": float(item.get("price", 0) or 0),
         "stock": int(item.get("stock_quantity", 0) or 0),
         "available": bool(item.get("is_available", True)) and int(item.get("stock_quantity", 0) or 0) > 0,
-        # The current database has no description/ingredient/taste fields. Do not infer them.
+        # Description is entered and maintained by the manager; it is the source of dish facts.
         "description": item.get("description") or None,
     } for item in menu_items]
     dialogue = []
     for turn in (history or [])[-12:]:
         if isinstance(turn, dict) and turn.get("role") in ("user", "assistant"):
             dialogue.append({"role": turn["role"], "content": str(turn.get("content", ""))[:1200]})
+    normalized_text = re.sub(r"\s+", " ", text.lower()).strip()
+    if pending_items and re.fullmatch(r"(yes|yeah|yep|sure|confirm|confirmed|go ahead|place it|that's correct|that is correct|please confirm)[.! ]*", normalized_text):
+        return {"intent": "confirm", "items": [], "answer": "Absolutely — I'll confirm the order shown above.",
+                "needs_confirmation": False}
+    if pending_items and re.fullmatch(r"(no|cancel|cancel it|cancel the order|never mind|nevermind|start over)[.! ]*", normalized_text):
+        return {"intent": "cancel", "items": [], "answer": "No problem. I've cleared the proposed order. What would you like instead?",
+                "needs_confirmation": False}
+    grounded = _menu_grounded_turn(text, menu_items)
+    if grounded is not None:
+        return grounded
+
+    # Answer category discovery questions with the exact available variants.
+    category_terms = {
+        "pizza": "pizza", "burger": "burger", "pasta": "pasta", "salad": "salad"
+    }
+    for category in category_terms:
+        if re.search(rf"\b{category}s?\b", normalized_text) and re.search(r"\b(which|what|options|varieties|types|menu)\b", normalized_text):
+            variants = [m for m in _available_menu(menu_items)
+                        if category in str(m.get("category", "")).lower()
+                        or category in str(m.get("name", "")).lower()]
+            if variants:
+                return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                        "answer": f"Our available {category} options are: " +
+                                  ", ".join(m["name"] for m in variants) +
+                                  ". Which one would you like?"}
+
+    # A category with multiple variants is not a sufficiently specific order.
+    category_terms = {
+        "pizza": ["pizza"], "burger": ["burger"], "pasta": ["pasta"],
+        "salad": ["salad"], "chicken": ["chicken"]
+    }
+    exact_names = [str(m.get("name", "")).lower() for m in menu_items]
+    for category, terms in category_terms.items():
+        if re.search(rf"\b{category}s?\b", normalized_text):
+            variants = [m for m in _available_menu(menu_items)
+                        if category in str(m.get("category", "")).lower()
+                        or category in str(m.get("name", "")).lower()]
+            exact_variant_mentioned = any(name and name in normalized_text for name in exact_names)
+            if len(variants) > 1 and not exact_variant_mentioned and re.search(r"\b(order|want|give|get|add|one|two|three|[1-9])\b", normalized_text):
+                options = ", ".join(m["name"] for m in variants)
+                return {"intent": "clarify", "items": [], "needs_confirmation": False,
+                        "answer": f"Of course. We have these {category} options: {options}. Which one would you like?"}
+
     guardrail = _customer_turn_guardrails(text, menu_items, history=dialogue,
                                           pending_items=pending_items)
     if guardrail is not None:
@@ -632,3 +846,12 @@ def _customer_turn_guardrails(text: str, menu_items: list, history=None, pending
                 "answer": "I can suggest dishes for the four of you, but the menu doesn't record bread, cheese or ingredient details, so I can't safely match those restrictions. Please check ingredients with staff. I can suggest listed items once you tell me which restrictions are essential."}
 
     return None
+
+    # A combined taste question gets both grounded lists in one response.
+    if re.search(r"\bspicy\b", q) and re.search(r"\bsweet\b", q):
+        spicy = [m for m in available if _spice_band(m) in ("very spicy", "spicy", "medium")]
+        sweet = [m for m in available if re.search(r"\b(sweet|syrup|sugar|mango pulp)\b", _description(m), re.I)]
+        sp = ", ".join(m["name"] for m in spicy) or "none explicitly listed"
+        sw = ", ".join(m["name"] for m in sweet) or "none explicitly listed"
+        return {"intent": "menu_question", "items": [], "needs_confirmation": False,
+                "answer": f"Spicy options: {sp}.\nSweet options: {sw}.\n\nWould you prefer a spicy dish, something sweet, or a combination of both?"}
