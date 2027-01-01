@@ -9,8 +9,8 @@ import os
 import secrets
 from pathlib import Path
 
-from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -19,11 +19,8 @@ from starlette.middleware.sessions import SessionMiddleware
 import db
 
 BASE = Path(__file__).resolve().parent
-UPLOAD_DIR = BASE / 'uploads' / 'food'
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title='Restaurant Order Agent', version='2.0.0')
 app.add_middleware(SessionMiddleware, secret_key=os.getenv('SESSION_SECRET','replace-this-development-secret-before-deployment'), same_site='lax', https_only=os.getenv('COOKIE_SECURE','0')=='1')
-app.mount('/uploads', StaticFiles(directory=str(BASE/'uploads'), check_dir=False), name='uploads')
 app.mount('/static', StaticFiles(directory=str(BASE/'static'), check_dir=False), name='static')
 
 
@@ -146,18 +143,6 @@ def menu_delete(item_id: int, _=Depends(manager_required)):
     return {'ok':True}
 
 
-@app.post('/api/menu/{item_id}/image')
-async def menu_image(item_id: int, image: UploadFile=File(...), _=Depends(manager_required)):
-    if not db.get_menu_item(item_id): raise HTTPException(status_code=404,detail='Food item not found')
-    allowed={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp'}
-    if image.content_type not in allowed: raise HTTPException(status_code=415,detail='Upload JPEG, PNG or WebP image')
-    content=await image.read()
-    if len(content)>5*1024*1024: raise HTTPException(status_code=413,detail='Image must be 5 MB or smaller')
-    filename=f'{item_id}-{secrets.token_hex(8)}{allowed[image.content_type]}'
-    (UPLOAD_DIR/filename).write_bytes(content)
-    return db.update_menu_item(item_id,{'image_path':f'/uploads/food/{filename}'})
-
-
 @app.get('/api/inventory/alerts')
 def inventory_alerts(_=Depends(manager_required)):
     return db.get_inventory_alerts()
@@ -182,7 +167,7 @@ def orders(_=Depends(manager_required)):
 
 
 @app.post('/api/customer/session/{table_number}')
-def customer_session(table_number: int, request: Request, response: Response):
+def customer_session(table_number: int, request: Request, response):
     session_id=request.cookies.get('restaurant_session') or secrets.token_urlsafe(24)
     result=db.create_customer_session(table_number,session_id)
     if not result: raise HTTPException(status_code=404,detail='Unknown table')
