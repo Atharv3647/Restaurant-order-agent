@@ -37,7 +37,6 @@
     .layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; align-items: start; }
     .menu { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
     .card, .cart, .chat { background: white; border: 1px solid var(--line); border-radius: 12px; padding: 15px; }
-    .card img { width: 100%; height: 130px; object-fit: cover; border-radius: 8px; background: #edf2ed; }
     .card h3 { margin: 10px 0 3px; }
     .card-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; }
     .cart { position: sticky; top: 12px; margin-top: 18px; }
@@ -57,10 +56,19 @@
     .chat input { flex: 1; min-width: 0; }
     .msg { padding: 10px; margin: 8px 0; border-radius: 8px; background: #f2f5f1; white-space: pre-wrap; }
     .chat-thread { display: flex; flex-direction: column; gap: 12px; max-height: 440px; overflow-y: auto; padding: 14px; margin: 12px 0; border: 1px solid var(--line); border-radius: 12px; background: #fbfcfb; }
-    .bubble { max-width: min(82%, 680px); padding: 11px 14px; border-radius: 15px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
-    .bubble.user { align-self: flex-start; background: #e8edf5; color: #1d2d44; border-bottom-left-radius: 4px; }
-    .bubble.assistant { align-self: flex-end; background: #e4f1e8; color: #173d30; border-bottom-right-radius: 4px; }
-    .bubble .who { display: block; font-size: 11px; font-weight: 700; opacity: .68; margin-bottom: 4px; }
+    .chat { padding: 20px; border-radius: 18px; box-shadow: 0 10px 30px #173d300b; }
+    .chat h2 { margin: 0; letter-spacing: -.02em; }
+    .chat-thread { min-height: 270px; max-height: 560px; padding: 20px; gap: 16px; background: linear-gradient(180deg,#fbfcfb,#f7faf7); }
+    .bubble { max-width: min(82%, 720px); padding: 14px 17px; border-radius: 18px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; box-shadow: 0 2px 8px #102b1c0a; }
+    .bubble.assistant { align-self: flex-start; background: #e5f2e9; color: #173d30; border-bottom-left-radius: 5px; }
+    .bubble.user { align-self: flex-end; background: #173d30; color: #fff; border-bottom-right-radius: 5px; }
+    .bubble .who { display: block; font-size: 11px; font-weight: 750; opacity: .7; margin-bottom: 5px; letter-spacing: .02em; }
+    .bubble.user .who { color: #d5e8db; opacity: .9; }
+    .chat form { align-items: stretch; }
+    .chat form input { border-radius: 24px; padding-left: 18px; border-color: #cddbd0; box-shadow: inset 0 1px 2px #12251b08; }
+    .chat form button { border-radius: 24px; min-width: 88px; font-weight: 700; }
+    .chat form button:hover { background: #205b43; }
+    .chat .muted { margin-top: 8px; }
     .chat form { align-items: stretch; }
     .chat form input { border-radius: 22px; padding-left: 16px; }
     .chat form button { border-radius: 22px; min-width: 82px; }
@@ -155,7 +163,6 @@
 
       $('menu').innerHTML = menu.map((dish) => `
         <article class="card">
-          <img src="${esc(dish.image_path || '')}" onerror="this.style.visibility='hidden'" alt="">
           <h3>${esc(dish.name)}</h3>
           <div class="muted">${esc(dish.category)} · ${dish.stock_quantity} available</div>
           ${dish.description ? `<p class="muted">${esc(dish.description)}</p>` : ''}
@@ -199,9 +206,9 @@
       if (!confirm(`Cancel order #${id}? Reserved stock will be returned.`)) return;
       try {
         await api(`/api/customer/orders/${tableNo()}/${id}/cancel`, { method: 'POST' });
-        $('chat-result').textContent = `Order #${id} cancelled. You can now place a replacement order.`;
+        $('result').textContent = `Order #${id} cancelled. You can now place a replacement order.`;
         await Promise.all([loadCustomerOrders(), loadMenu()]);
-      } catch (error) { $('chat-result').textContent = error.message; }
+      } catch (error) { $('result').textContent = error.message; }
     };
 
     // ===== Cart =====
@@ -283,7 +290,7 @@
       $('message').value = '';
       const thinking = document.createElement('div');
       thinking.className = 'bubble assistant';
-      thinking.textContent = 'Thinking…';
+      thinking.innerHTML = '<span class="who">Restaurant assistant</span><span>Thinking…</span>';
       $('chat-thread').appendChild(thinking);
       $('chat-thread').scrollTop = $('chat-thread').scrollHeight;
 
