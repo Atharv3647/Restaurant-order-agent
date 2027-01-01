@@ -9,7 +9,7 @@ import os
 import secrets
 from pathlib import Path
 
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -167,7 +167,7 @@ def orders(_=Depends(manager_required)):
 
 
 @app.post('/api/customer/session/{table_number}')
-def customer_session(table_number: int, request: Request, response):
+def customer_session(table_number: int, request: Request, response: Response):
     session_id=request.cookies.get('restaurant_session') or secrets.token_urlsafe(24)
     result=db.create_customer_session(table_number,session_id)
     if not result: raise HTTPException(status_code=404,detail='Unknown table')
@@ -212,7 +212,8 @@ def customer_chat(table_number: int, body: dict, request: Request):
         raise HTTPException(status_code=403, detail='Select your table to start a customer session')
 
     try:
-        from restaurant_agent import analyze_customer_turn, default_llm
+        from assistant import analyze_customer_turn
+        from restaurant_agent import default_llm
         menu_items = db.list_menu(include_unavailable=True)
         history = body.get('history', [])
         pending_items = body.get('pending_items', [])
@@ -225,18 +226,10 @@ def customer_chat(table_number: int, body: dict, request: Request):
         ))
 
     intent = result['intent']
-    attempts_remaining = max(0, 3 - db.get_chat_attempts(session_id))
+    attempts_remaining = None
 
     if intent == 'unrelated':
-        state = db.consume_chat_attempt(session_id, 3)
-        message = ("I'm here to help with our restaurant menu and food orders. "
-                   "I can't help with unrelated topics. Please ask me about a dish or an order.")
-        if state['exhausted']:
-            message += ' You have used all 3 order attempts for this table session; please ask restaurant staff for help.'
-        else:
-            message += f" You have {state['remaining']} of 3 order attempts remaining."
-        return {'accepted': False, 'kind': 'unrelated', 'message': message,
-                'attempts_remaining': state['remaining']}
+        return {'accepted': False, 'kind': 'unrelated', 'message': result['answer']}
 
     if intent == 'confirm':
         if not isinstance(pending_items, list) or not pending_items:
@@ -250,10 +243,9 @@ def customer_chat(table_number: int, body: dict, request: Request):
                     'message': f"Your order #{order['id']} is confirmed for Table {table_number}. Thank you!",
                     'attempts_remaining': attempts_remaining}
         except ValueError as e:
-            state = db.consume_chat_attempt(session_id, 3)
             return {'accepted': False, 'kind': 'stock_error', 'message':
                     f"I couldn't confirm that order because stock changed: {e}. Please choose another available item.",
-                    'attempts_remaining': state['remaining']}
+                    'attempts_remaining': None}
 
     if intent == 'cancel':
         return {'accepted': False, 'kind': 'cancelled_draft',
@@ -261,7 +253,7 @@ def customer_chat(table_number: int, body: dict, request: Request):
                 'clear_pending': True, 'attempts_remaining': attempts_remaining}
 
     if intent in ('menu_question', 'recommendation', 'clarify'):
-        return {'accepted': False, 'kind': intent, 'message': result['answer'],
+        return {'accepted': False, 'kind': intent, 'message': result['answer'], 'clear_pending': result.get('clear_pending', False),
                 'recommendations': [m['name'] for m in menu_items
                                     if m.get('is_available') and int(m.get('stock_quantity', 0)) > 0][:3]
                                     if intent == 'recommendation' else [],
@@ -284,17 +276,16 @@ def customer_chat(table_number: int, body: dict, request: Request):
             else:
                 total += float(menu_item.get('price', 0)) * item['quantity']
         if unavailable:
-            state = db.consume_chat_attempt(session_id, 3)
             available_names = [m['name'] for m in menu_items
                                if m.get('is_available') and int(m.get('stock_quantity', 0)) > 0][:4]
             return {'accepted': False, 'kind': 'stock_error',
                     'message': 'I can’t reserve that combination right now: ' + '; '.join(unavailable) +
                                '. No items were reserved. Available options include: ' +
                                (', '.join(available_names) if available_names else 'none at the moment') + '.',
-                    'suggestions': available_names, 'attempts_remaining': state['remaining']}
+                    'suggestions': available_names, 'attempts_remaining': None}
         lines = ', '.join(f"{x['quantity']} × {x['name']}" for x in items)
         return {'accepted': False, 'kind': 'draft', 'pending_items': items,
-                'message': f"Here's the order I understood: {lines}. Estimated total: ₹{total:.2f}. Would you like me to confirm this order? You can also tell me what you'd like to change.",
+                'message': (result['note'] + '\n' if result.get('note') else '') + f"Here's your order: {lines}. Estimated total: ₹{total:.2f}. Would you like me to confirm this order? You can also tell me what you'd like to change.",
                 'attempts_remaining': attempts_remaining}
 
     return {'accepted': False, 'kind': 'clarify',
