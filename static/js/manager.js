@@ -4,12 +4,10 @@ const $ = (id) => document.getElementById(id);
 let menuCache = []; // latest menu, shared by the menu and inventory views
 
 async function api(url, options = {}) {
-  // For file uploads (FormData) the browser must set Content-Type itself
-  const isUpload = options.body instanceof FormData;
   const response = await fetch(url, {
     ...options,
     headers: {
-      ...(isUpload ? {} : { 'Content-Type': 'application/json' }),
+      'Content-Type': 'application/json',
       ...options.headers,
     },
   });
@@ -63,7 +61,6 @@ async function loadMenu() {
     <tr>
       <td>
         <div class="food-name">
-          <img src="${esc(item.image_path || '')}" onerror="this.style.visibility='hidden'" alt="">
           <span>${esc(item.name)}<small class="food-category">${esc(item.category)}</small></span>
         </div>
       </td>
@@ -212,16 +209,6 @@ async function saveItem(event) {
       method: id ? 'PUT' : 'POST',
       body: JSON.stringify(body),
     });
-    // If the photo upload fails, saving again updates this item instead of adding a copy
-    fields.id.value = saved.id;
-
-    const file = fields.image.files[0];
-    if (file) {
-      const upload = new FormData();
-      upload.append('image', file);
-      await api(`/api/menu/${saved.id}/image`, { method: 'POST', body: upload });
-    }
-
     $('item-dialog').close();
     await refresh();
   } catch (error) {

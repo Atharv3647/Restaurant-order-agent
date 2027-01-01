@@ -97,7 +97,6 @@ main { max-width: 1180px; margin: 26px auto; padding: 0 22px; }
 .data-table th { text-align: left; font-size: 13px; color: var(--muted); background: #f7f9f6; }
 .data-table tbody tr:hover { background: #f7f9f6; }
 .food-name { display: flex; align-items: center; gap: 10px; font-weight: 650; }
-.food-name img { width: 42px; height: 42px; object-fit: cover; border-radius: 8px; background: var(--green-100); }
 .row-actions { display: flex; gap: 7px; }
 .row-actions button { padding: 7px 12px; font-size: 13px; }
 
@@ -147,7 +146,6 @@ dialog input:not([type=checkbox]):not([type=file]) {
   border-radius: 8px;
   font: inherit;
 }
-dialog input[type=file] { display: block; max-width: 100%; margin-top: 7px; }
 dialog {
   width: min(560px, calc(100% - 24px));
   padding: 24px;
