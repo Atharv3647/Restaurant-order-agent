@@ -101,7 +101,10 @@ def reply(answer, intent="menu_question", items=None, **extra):
 
 
 def listing(intro, dishes, outro="Which one would you like?"):
-    lines = [f"• {d['name']} ({money(price(d))}): {str(d.get('description'))[:90].rstrip()}" for d in dishes]
+    def short(d):
+        text = str(d.get("description") or "").split("Allergens")[0].strip()
+        return text if len(text) <= 90 else text[:90].rsplit(" ", 1)[0] + "…"
+    lines = [f"• {d['name']} ({money(price(d))})" + (f": {short(d)}" if len(dishes) <= 5 else "") for d in dishes]
     return reply("\n".join([intro, *lines, outro]))
 
 
@@ -115,7 +118,7 @@ def find(phrase, menu):
     wanted = {w for w in words(phrase) if w not in FILLER and not w.isdigit()}
     partial = [d for d in menu if wanted and wanted <= set(words(d["name"]))]
     # "burger" must list every burger, even if a dish is literally called "Burger"
-    if len(wanted) == 1 and len(partial) > 1:
+    if len(wanted) == 1 and len(partial) > 1 and not any(len(words(d["name"])) > 1 for d in exact):
         return [d for d in partial if complete(d)] or partial
     return exact or partial
 
@@ -133,7 +136,10 @@ def edit_cart(text, menu, cart, allergies, previous):
         action = verb or ("add" if waiting or re.match(rf"\s*{NUM}", clause) else None)
         if not action:
             continue
-        number = re.search(NUM, clause)
+        unnamed = clause
+        for d in menu:
+            unnamed = re.sub(re.escape(d["name"].lower()), " item ", unnamed)
+        number = re.search(NUM, unnamed)
         qty = (int(NUMBERS.get(number[1], number[1])) if number
                else int(waiting[1]) if waiting else 1)
         pool = [d for d in menu if d["name"] in cart] if action == "remove" else menu
@@ -243,7 +249,7 @@ def suggest(text, menu, allergies):
         return reply("I couldn't find a listed dish matching all of that. Which preference matters most?" + warning, "clarify")
     if not vegan and not allergies:
         dishes = sorted(dishes, key=lambda d: (not has("cheap|affordable", text) and not has("|".join(label) or "x^", facts(d)), price(d)))
-    everything = has("all|which|list|menu|options", text)
+    everything = has("all|list|menu|options", text)
     intro = f"Here are some {' '.join(label) or 'available'} choices:"
     result = listing(intro, dishes if everything or vegan or allergies else dishes[:3])
     result["answer"] += warning
@@ -328,6 +334,26 @@ def analyze_customer_turn(json_llm, text, menu_items, history=None, pending_item
     if has("remove|delete", q) and not cart and not has("add|give|order|want", q):
         return reply("Your order is empty, so there's nothing to remove yet.", "clarify")
 
+    # health conditions: no claims, just a few gentle listed options
+    if has("acidity|acid reflux|gastric|heartburn|ulcer|upset stomach|stomach (?:ache|pain)", q):
+        gentle = [d for d in menu if complete(d) and in_stock(d) and diet_ok(d, allergies) and spice(d) == 0
+                  and not has("chill?i|tangy|lemon|tomato|fiery|fried|crispy|masala", facts(d))]
+        gentle.sort(key=lambda d: (role(d) == "dessert", price(d)))
+        note = "Sorry you're dealing with that. I can't say what will ease it, so please follow your doctor's advice."
+        if not gentle:
+            return reply(note + " Our staff can help you choose something plain.")
+        return listing(note + " These are mild, with no chilli, tomato or lemon listed:", gentle[:3],
+                       "Would you like one? Ask our staff for less butter or oil if that troubles you.")
+    if (has("friends|family|expectations|birthday|celebrat\\w*|anniversary|first time", q) and not find(q, menu)
+            and not has("suggest|recommend|something|add|order|under|budget|allergic|meal|menu", q)):
+        return reply("Welcome, and great to have you and your company here! We'll do our best to make it a good one. "
+                     "How many of you are there, veg or non-veg, and do you have a budget in mind?")
+
+    # a dish name on its own means "add one" (the draft still needs confirmation)
+    only = find(q, menu)
+    if len(only) == 1 and "?" not in q and set(words(q)) <= set(words(only[0]["name"])) | FILLER:
+        q = "add " + q
+
     asking = re.match(r"(what|which|does|do|is|are|how|tell|price)\b", q)
     if not asking and not has("suggest|recommend|something", q):
         edited = edit_cart(q, menu, cart, allergies, previous)
@@ -350,7 +376,7 @@ def analyze_customer_turn(json_llm, text, menu_items, history=None, pending_item
         res = json_llm.invoke([("system", prompt), ("human", text)])
         data = json.loads(getattr(res, "content", res))
         if data.get("intent") == "unrelated":
-            return reply("I can only help with our menu and food orders. What would you like to eat?", "unrelated")
+            return reply("Happy to chat, though I'm best with food! Shall I suggest something, or show you the menu?", "unrelated")
         if data.get("intent") == "suggest":
             return suggest(str(data.get("preference", "")), menu, allergies)
     except Exception:
